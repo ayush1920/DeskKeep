@@ -32,9 +32,9 @@ fn empty_host_fails_cleanly_without_connecting() {
 }
 
 #[test]
-#[ignore = "Requires reachable SSH host in C:\\Users\\Ayush\\AppData\\Roaming\\deskkeep\\config.json"]
+#[ignore = "Requires reachable SSH host in %APPDATA%\\deskkeep\\config.json"]
 fn live_persistent_socket_is_sub_50ms_and_isolates_exit() {
-    let cfg_path = PathBuf::from(r"C:\Users\Ayush\AppData\Roaming\deskkeep\config.json");
+    let cfg_path = deskkeep::config::default_config_path();
     let (cfg, _) = deskkeep::config::AppConfig::load_or_init(&cfg_path);
     let sess = SshSession::new();
 

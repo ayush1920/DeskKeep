@@ -82,3 +82,88 @@ fn usage_history_clamps_values_and_resets_on_clock_rewind() {
     h.clear();
     assert!(h.is_empty());
 }
+
+#[test]
+fn computes_rapl_watts_with_wraparound_and_guards() {
+    use deskkeep::tasks::{RaplEnergySample, compute_rapl_watts, tdp_y_axis_max};
+
+    let p = RaplEnergySample {
+        energy_uj: 10_000_000,
+        max_energy_uj: 100_000_000,
+        time_secs: 100.0,
+    };
+    let c = RaplEnergySample {
+        energy_uj: 25_000_000,
+        max_energy_uj: 100_000_000,
+        time_secs: 101.0,
+    };
+    assert!((compute_rapl_watts(p, c).unwrap() - 15.0).abs() < 0.01);
+
+    // Wraparound across max_energy_uj
+    let pw = RaplEnergySample {
+        energy_uj: 95_000_000,
+        max_energy_uj: 100_000_000,
+        time_secs: 10.0,
+    };
+    let cw = RaplEnergySample {
+        energy_uj: 15_000_000,
+        max_energy_uj: 100_000_000,
+        time_secs: 12.0,
+    };
+    assert!((compute_rapl_watts(pw, cw).unwrap() - 10.0).abs() < 0.01);
+
+    // Invalid dt rejected
+    assert!(compute_rapl_watts(p, p).is_none());
+
+    // Y-axis ceiling covers both peak and PL1 limit cleanly
+    assert_eq!(tdp_y_axis_max(12.0, Some(25.0)), 35.0);
+    assert_eq!(tdp_y_axis_max(58.0, None), 85.0);
+    assert_eq!(tdp_y_axis_max(0.0, None), 15.0);
+
+    // UsageHistory stores and normalizes optional TDP watts
+    let mut h = UsageHistory::new(60.0);
+    h.push_with_tdp(10.0, 20.0, 30.0, Some(18.5));
+    h.push_with_tdp(20.0, 25.0, 32.0, None);
+    h.push_with_tdp(30.0, 40.0, 33.0, Some(31.2));
+    assert!((h.latest_tdp().unwrap() - 31.2).abs() < 0.01);
+    assert!((h.peak_tdp() - 31.2).abs() < 0.01);
+    let pts = h.tdp_points(30.0);
+    assert_eq!(pts.len(), 2);
+}
+
+#[test]
+fn rapl_bundle_prefers_valid_psys_and_falls_back_to_cpu_plus_dram() {
+    use deskkeep::tasks::{RaplBundle, RaplEnergySample, compute_rapl_bundle_power};
+
+    let sample = |e: u64, t: f64| RaplEnergySample {
+        energy_uj: e,
+        max_energy_uj: 262_143_328_850,
+        time_secs: t,
+    };
+
+    // IdeaPad quirk: psys (1.85W) < package-0 (2.45W) => ignore psys, return CPU + DRAM (2.78W)
+    let p_ideapad = RaplBundle {
+        pkg: sample(10_000_000, 100.0),
+        dram: Some(sample(1_000_000, 100.0)),
+        psys: Some(sample(5_000_000, 100.0)),
+    };
+    let c_ideapad = RaplBundle {
+        pkg: sample(12_450_000, 101.0),
+        dram: Some(sample(1_330_000, 101.0)),
+        psys: Some(sample(6_850_000, 101.0)),
+    };
+    let (w, src, detail) = compute_rapl_bundle_power(&p_ideapad, &c_ideapad).unwrap();
+    assert!((w - 2.78).abs() < 0.02);
+    assert_eq!(src, "CPU+DRAM");
+    assert!(detail.contains("CPU 2.5") || detail.contains("CPU 2.4"));
+
+    // Valid full-system psys (8.0W >= 2.5W) => report System = 8.0W
+    let c_full = RaplBundle {
+        pkg: sample(12_500_000, 101.0),
+        dram: Some(sample(1_400_000, 101.0)),
+        psys: Some(sample(13_000_000, 101.0)),
+    };
+    let (w2, src2, _) = compute_rapl_bundle_power(&p_ideapad, &c_full).unwrap();
+    assert!((w2 - 8.0).abs() < 0.02);
+    assert_eq!(src2, "System");
+}

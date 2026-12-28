@@ -61,4 +61,17 @@ fn default_config_uses_auto_native_resolution() {
     assert!(is_auto_setting(&cfg.paths.native_mode));
     assert!(is_auto_setting(&cfg.paths.native_label));
     assert_eq!(cfg.paths.alt_mode, "1920x1080");
+    assert!(!cfg.show_tdp_monitor, "TDP monitor must be disabled by default");
+}
+
+#[test]
+fn tdp_monitor_setting_defaults_false_for_legacy_json_and_roundtrips() {
+    let legacy: AppConfig = serde_json::from_str(r#"{"app_title":"Legacy"}"#).unwrap();
+    assert!(!legacy.show_tdp_monitor);
+
+    let mut cfg = AppConfig::default();
+    cfg.show_tdp_monitor = true;
+    let json = serde_json::to_string(&cfg).unwrap();
+    let decoded: AppConfig = serde_json::from_str(&json).unwrap();
+    assert!(decoded.show_tdp_monitor);
 }

@@ -170,3 +170,28 @@ __PT__|20|99999
     assert!((p10.cpu_pct.unwrap() - 15.0).abs() < 0.01);
     assert!((p20.cpu_pct.unwrap() - 400.0).abs() < 0.01);
 }
+
+#[test]
+fn parses_remote_tdp_markers_across_rapl_hwmon_battery_and_blocked() {
+    let rapl = parse_remote_tasks_output(
+        "__SYS__|2000/8000|0.50|4\n__TDP__|rapl|123456789|262143328850|25000000|105.25",
+    );
+    assert_eq!(rapl.tdp_source, "RAPL");
+    assert_eq!(rapl.tdp_limit_watts, Some(25.0));
+    assert_eq!(rapl.rapl_sample.unwrap().energy_uj, 123_456_789);
+    assert!(rapl.tdp_unavailable_reason.is_none());
+
+    let hwmon = parse_remote_tasks_output("__SYS__|2000/8000|0.50|4\n__TDP__|hwmon|18500000|45000000");
+    assert_eq!(hwmon.tdp_source, "hwmon");
+    assert!((hwmon.tdp_watts.unwrap() - 18.5).abs() < 0.01);
+    assert_eq!(hwmon.tdp_limit_watts, Some(45.0));
+
+    let bat = parse_remote_tasks_output("__SYS__|2000/8000|0.50|4\n__TDP__|battery|9200000|0");
+    assert_eq!(bat.tdp_source, "Battery");
+    assert!((bat.tdp_watts.unwrap() - 9.2).abs() < 0.01);
+
+    let blocked =
+        parse_remote_tasks_output("__SYS__|2000/8000|0.50|4\n__TDP__|blocked|rapl-permission|25000000");
+    assert_eq!(blocked.tdp_unavailable_reason.as_deref(), Some("rapl-permission"));
+    assert_eq!(blocked.tdp_limit_watts, Some(25.0));
+}

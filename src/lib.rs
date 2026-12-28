@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod config;
+pub mod kvm_shield;
 pub mod panel;
 pub mod platform;
 pub mod poller;

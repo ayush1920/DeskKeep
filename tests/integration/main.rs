@@ -137,9 +137,9 @@ fn local_win32_tracker_reads_real_ppids_memory_and_cpu_delta() {
 }
 
 #[test]
-#[ignore = "Requires reachable SSH host in C:\\Users\\Ayush\\AppData\\Roaming\\deskkeep\\config.json"]
+#[ignore = "Requires reachable SSH host in %APPDATA%\\deskkeep\\config.json"]
 fn live_remote_tasks_fetch_and_tree() {
-    let cfg_path = PathBuf::from(r"C:\Users\Ayush\AppData\Roaming\deskkeep\config.json");
+    let cfg_path = deskkeep::config::default_config_path();
     let (cfg, _) = AppConfig::load_or_init(&cfg_path);
     let conn: ConnectionConfig = cfg.connection;
     let s1 = fetch_remote_tasks(&conn, None);
@@ -202,4 +202,21 @@ fn end_to_end_proc_stat_deltas_override_stale_ps_lifetime_average() {
     assert_eq!(format_cpu_value(spinner.cpu_pct, s2.cpu_cores, CpuDisplayMode::Relative), "0.0%");
     assert_eq!(format_cpu_value(active.cpu_pct, s2.cpu_cores, CpuDisplayMode::Absolute), "50.0%");
     assert_eq!(format_cpu_value(active.cpu_pct, s2.cpu_cores, CpuDisplayMode::Relative), "6.2%");
+}
+
+#[test]
+fn local_windows_tdp_pdh_tracker_runs_without_panic() {
+    let mut tracker = LocalSysTracker::default();
+    let _first = tracker.sample_metrics_only_with_tdp(true);
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let second = tracker.sample_metrics_only_with_tdp(true);
+    assert!(second.metrics_only);
+    println!(
+        "LOCAL_TDP: watts={:?} source={:?} detail={:?} reason={:?}",
+        second.tdp_watts, second.tdp_source, second.tdp_detail, second.tdp_unavailable_reason
+    );
+    if let Some(w) = second.tdp_watts {
+        assert!(w >= 0.0 && w <= 500.0, "unexpected local TDP reading: {w}W");
+        assert!(!second.tdp_source.is_empty());
+    }
 }

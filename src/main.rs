@@ -2,13 +2,15 @@
 
 use deskkeep::audio::{AudioTarget, spawn_lan_audio_receiver};
 use deskkeep::config::{
-    self, AppConfig, BackdropKind, BlurLevel, KvmEdge, format_native_label, is_auto_setting,
+    self, AppConfig, BackdropKind, BlurLevel, KvmEdge, is_auto_setting,
     resolve_cli_args, shell_quote,
 };
+use deskkeep::kvm_shield::KvmShield;
 use deskkeep::panel::{
-    PanelMode, build_hdmi_res_scaled_cmd, build_panel_apply_cmd, compute_scaled_dims,
-    format_mode_label, format_panel_badge, format_panel_header, is_panel_physically_on,
-    parse_mode_dims, parse_poll_line,
+    PanelMode, build_hdmi_res_target_cmd, build_panel_apply_cmd, format_mode_label,
+    format_panel_badge, format_panel_header, infer_hdmi_res_state_with_presets,
+    is_panel_physically_on, parse_mode_dims, parse_poll_line, preset_effective_dims,
+    scale_presets_for_base,
 };
 use deskkeep::platform::{
     MIN_WINDOW_H, MIN_WINDOW_W, TITLEBAR_LOGICAL_H, UI_SCALE_BITS, apply_window_style,
@@ -18,17 +20,17 @@ use deskkeep::platform::{
 use deskkeep::poller::LatestWinsPoller;
 use deskkeep::ssh_session::SshSession;
 use deskkeep::tasks::{
-    CpuDisplayMode, CpuStatSample, LocalSysTracker, TaskSnapshot, TaskSort, TaskTarget,
-    UsageHistory, build_process_tree, compute_cpu_usage_pct, fetch_remote_metrics_via,
-    fetch_remote_tasks_with_deltas, filter_and_sort,
+    CpuDisplayMode, CpuStatSample, LocalSysTracker, RaplBundle, TaskSnapshot, TaskSort,
+    TaskTarget, UsageHistory, build_process_tree, compute_cpu_usage_pct,
+    fetch_remote_metrics_with_bundle, fetch_remote_tasks_with_bundle, filter_and_sort,
     format_cpu_value, format_mem_mb, format_ram_pct, kill_process_via,
 };
 use deskkeep::ui::{
-    IconKind, MainTab, Palette, SettingsSection, TreeAction, apply_slim_scroll_style,
+    IconKind, MainTab, Palette, SettingsSection, TdpGraphMeta, TreeAction, apply_slim_scroll_style,
     compact_input, draw_focus_ring, draw_icon, flat_button_icon, flat_button_sized,
-    flat_button_sized_enabled, hairline, infer_launcher_icon, keyboard_activated, mode_row,
-    nav_tab, section_label, settings_list_row, slim_slider, task_columns, tiny_title_btn,
-    toggle_switch, tree_disclosure_btn, truncate_chars, usage_graph,
+    hairline, infer_launcher_icon, keyboard_activated, mode_row,
+    nav_tab, section_label, settings_list_row, slim_slider, styled_dropdown, task_columns,
+    tiny_title_btn, toggle_switch, tree_disclosure_btn, truncate_chars, usage_graph_with_tdp,
 };
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
@@ -38,15 +40,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Scale presets for the Windows-style HDMI resolution slider (relative to selected base mode).
-const RES_SCALES: &[(f32, &str)] = &[(1.0, "1×"), (1.25, "1.25×"), (1.5, "1.5×"), (2.0, "2×")];
 const RES_CONFIRM_SECS: u64 = 15;
+/// Force a periodic re-sync of the HDMI resolution selector at least every 5 minutes.
+const RES_SYNC_INTERVAL_SECS: u64 = 300;
 
 #[derive(Clone, Debug, PartialEq)]
 struct ResConfig {
     /// `"native"` (uses `xrandr --auto`) or explicit mode string such as `"1920x1080"`.
     mode: String,
-    /// Index into `RES_SCALES`.
+    /// Index into `scale_presets_for_base(base_mode)`.
     scale_idx: usize,
 }
 
@@ -77,6 +79,8 @@ struct LiveStatus {
     preferred_mode: String,
     alt_supported: bool,
     hdmi_modes: Vec<String>,
+    hdmi_active_mode: String,
+    hdmi_active_res: String,
     resolution: String,
     screensaver_active: bool,
     hdmi_connected: bool,
@@ -104,6 +108,8 @@ struct PollSnapshot {
     preferred_mode: String,
     alt_supported: bool,
     hdmi_modes: Vec<String>,
+    hdmi_active_mode: String,
+    hdmi_active_res: String,
     resolution: String,
     screensaver_active: bool,
     hdmi_connected: bool,
@@ -138,6 +144,7 @@ DISP=$(xrandr --current 2>/dev/null | awk -v hdmi={hdmi_q} -v intr={int_q} -v al
     geom=""
     for (i=3; i<=NF; i++) if ($i ~ /^[0-9]+x[0-9]+\+/) {{ split($i,g,"+"); geom=g[1]; break }}
     if (is_p && geom!="") {{ pgeom=geom }}
+    if (cur==hdmi && geom!="") {{ hgeom=geom }}
     if (ageom=="" && geom!="") {{ ageom=geom }}
     next
   }}
@@ -146,6 +153,7 @@ DISP=$(xrandr --current 2>/dev/null | awk -v hdmi={hdmi_q} -v intr={int_q} -v al
     m=$1; sub(/_.*$/,"",m)
     if ($0 ~ /\*/) {{
       if (is_p) {{ pout=cur; pmode=m }}
+      if (cur==hdmi) {{ hmode=m }}
       if (aout=="") {{ aout=cur; amode=m }}
       if (cur==intr) {{ edp_on=1 }}
     }}
@@ -159,7 +167,7 @@ DISP=$(xrandr --current 2>/dev/null | awk -v hdmi={hdmi_q} -v intr={int_q} -v al
     fmode=(pmode!=""?pmode:(amode==""?"—":amode))
     fres=(pgeom!=""?pgeom:(ageom!=""?ageom:(fb==""?"—":fb)))
     pref=(hpref!=""?hpref:apref)
-    print fout "|" fmode "|" fres "|" (pref==""?"—":pref) "|" (halt+0) "|" (edp_on+0) "|" hmodes
+    print fout "|" fmode "|" fres "|" (pref==""?"—":pref) "|" (halt+0) "|" (edp_on+0) "|" hmodes "|" hmode "|" hgeom
   }}
 ')
 VOL=$(pactl get-sink-volume @DEFAULT_SINK@ 2>/dev/null | grep -oE '[0-9]+%' | head -n1 | tr -d '%')
@@ -169,11 +177,13 @@ HCONN=$(cat /sys/class/drm/card*-HDMI-A-*/status 2>/dev/null | grep -q '^connect
 BL_DIR=$(ls -d /sys/class/backlight/* 2>/dev/null | head -n1 || true)
 BL_PWR=$([ -n "$BL_DIR" ] && cat "$BL_DIR/bl_power" 2>/dev/null || echo -1)
 BL_CUR=$([ -n "$BL_DIR" ] && cat "$BL_DIR/brightness" 2>/dev/null || echo -1)
-# Reassemble to: sink|active_out|phys_mode|fb_res|pref_mode|alt_ok|vol|mute|ss|hdmi_conn|edp_on|bl_power|bl_br|hdmi_modes
+# Reassemble to: sink|active_out|phys_mode|fb_res|pref_mode|alt_ok|vol|mute|ss|hdmi_conn|edp_on|bl_power|bl_br|hdmi_modes|hdmi_mode|hdmi_res
 AOUT=$(echo "$DISP" | cut -d'|' -f1-5)
 EDP_ON=$(echo "$DISP" | cut -d'|' -f6)
 HMODES=$(echo "$DISP" | cut -d'|' -f7)
-echo "${{SINK}}|${{AOUT}}|${{VOL:-100}}|${{MUTE:-no}}|${{SS}}|${{HCONN}}|${{EDP_ON:-0}}|${{BL_PWR:--1}}|${{BL_CUR:--1}}|${{HMODES}}""#
+HMODE=$(echo "$DISP" | cut -d'|' -f8)
+HRES=$(echo "$DISP" | cut -d'|' -f9)
+echo "${{SINK}}|${{AOUT}}|${{VOL:-100}}|${{MUTE:-no}}|${{SS}}|${{HCONN}}|${{EDP_ON:-0}}|${{BL_PWR:--1}}|${{BL_CUR:--1}}|${{HMODES}}|${{HMODE}}|${{HRES}}""#
     );
 
     let t0 = Instant::now();
@@ -197,6 +207,8 @@ echo "${{SINK}}|${{AOUT}}|${{VOL:-100}}|${{MUTE:-no}}|${{SS}}|${{HCONN}}|${{EDP_
                 preferred_mode: p.preferred_mode,
                 alt_supported: p.alt_supported,
                 hdmi_modes: p.hdmi_modes,
+                hdmi_active_mode: p.hdmi_active_mode,
+                hdmi_active_res: p.hdmi_active_res,
                 resolution: p.resolution,
                 screensaver_active: p.screensaver_active,
                 hdmi_connected: p.hdmi_connected,
@@ -220,6 +232,8 @@ echo "${{SINK}}|${{AOUT}}|${{VOL:-100}}|${{MUTE:-no}}|${{SS}}|${{HCONN}}|${{EDP_
             preferred_mode: "—".to_string(),
             alt_supported: false,
             hdmi_modes: Vec::new(),
+            hdmi_active_mode: String::new(),
+            hdmi_active_res: String::new(),
             resolution: "—".to_string(),
             screensaver_active: false,
             hdmi_connected: false,
@@ -245,6 +259,8 @@ fn apply_poll(s: &mut LiveStatus, snap: PollSnapshot) {
     s.preferred_mode = snap.preferred_mode;
     s.alt_supported = snap.alt_supported;
     s.hdmi_modes = snap.hdmi_modes;
+    s.hdmi_active_mode = snap.hdmi_active_mode;
+    s.hdmi_active_res = snap.hdmi_active_res;
     s.resolution = snap.resolution;
     s.screensaver_active = snap.screensaver_active;
     s.hdmi_connected = snap.hdmi_connected;
@@ -262,15 +278,6 @@ fn effective_native_mode(cfg: &AppConfig, st: &LiveStatus) -> String {
         st.preferred_mode.clone()
     } else {
         String::new()
-    }
-}
-
-fn effective_native_label(cfg: &AppConfig, st: &LiveStatus) -> String {
-    if !is_auto_setting(&cfg.paths.native_label) {
-        cfg.paths.native_label.trim().to_string()
-    } else {
-        let mode = effective_native_mode(cfg, st);
-        format_native_label(&mode)
     }
 }
 
@@ -372,6 +379,8 @@ struct RemoteHubApp {
     res_applied: ResConfig,
     res_staged: Option<ResConfig>,
     res_confirm: Option<(ResConfig, Instant)>,
+    res_last_sync: Option<Instant>,
+    res_last_sig: (String, String),
 
     // Task manager state
     task_target: TaskTarget,
@@ -388,6 +397,8 @@ struct RemoteHubApp {
     tasks_prev_stat: Arc<Mutex<Option<CpuStatSample>>>,
     tasks_prev_list_stat: Arc<Mutex<Option<CpuStatSample>>>,
     tasks_prev_ticks: Arc<Mutex<Option<HashMap<u32, u64>>>>,
+    tasks_prev_rapl: Arc<Mutex<Option<RaplBundle>>>,
+    show_tdp_flag: Arc<AtomicBool>,
     local_tracker: Arc<Mutex<LocalSysTracker>>,
     tasks_epoch: Instant,
     manual_task_refresh: Arc<AtomicBool>,
@@ -405,7 +416,12 @@ struct RemoteHubApp {
 
     // Editable numeric input buffer for Settings -> Connection
     audio_port_buf: String,
+    app_icon_tex: egui::TextureHandle,
+    kvm_shield: KvmShield,
 }
+
+const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/deskkeep_64.rgba");
+const APP_ICON_SIZE: usize = 64;
 
 impl RemoteHubApp {
     fn new(cc: &eframe::CreationContext<'_>, config_path: PathBuf, start_tab: Option<String>) -> Self {
@@ -447,6 +463,8 @@ impl RemoteHubApp {
         let tasks_prev_stat = Arc::new(Mutex::new(None));
         let tasks_prev_list_stat = Arc::new(Mutex::new(None));
         let tasks_prev_ticks = Arc::new(Mutex::new(None));
+        let tasks_prev_rapl = Arc::new(Mutex::new(None));
+        let show_tdp_flag = Arc::new(AtomicBool::new(cfg.show_tdp_monitor));
         let local_tracker = Arc::new(Mutex::new(LocalSysTracker::default()));
         let tasks_epoch = Instant::now();
         let manual_task_refresh = Arc::new(AtomicBool::new(false));
@@ -473,6 +491,8 @@ impl RemoteHubApp {
             let prev_stat_w = Arc::clone(&tasks_prev_stat);
             let prev_list_stat_w = Arc::clone(&tasks_prev_list_stat);
             let prev_ticks_w = Arc::clone(&tasks_prev_ticks);
+            let prev_rapl_w = Arc::clone(&tasks_prev_rapl);
+            let tdp_flag_w = Arc::clone(&show_tdp_flag);
             let last_list_w = Arc::clone(&last_task_poll);
             let local_w = Arc::clone(&local_tracker);
             let data_out = Arc::clone(&tasks_data);
@@ -484,6 +504,7 @@ impl RemoteHubApp {
             LatestWinsPoller::new(
                 base_task_ms,
                 move |req: TaskReq| {
+                    let include_tdp = tdp_flag_w.load(Ordering::Relaxed);
                     let include_procs = req.manual
                         || last_list_w
                             .lock()
@@ -494,10 +515,17 @@ impl RemoteHubApp {
                             let prev_sys = prev_stat_w.lock().ok().and_then(|g| *g);
                             let prev_list = prev_list_stat_w.lock().ok().and_then(|g| *g);
                             let prev_t = prev_ticks_w.lock().ok().and_then(|g| g.clone());
-                            let mut s = fetch_remote_tasks_with_deltas(
+                            let prev_r = if include_tdp {
+                                prev_rapl_w.lock().ok().and_then(|g| *g)
+                            } else {
+                                None
+                            };
+                            let mut s = fetch_remote_tasks_with_bundle(
                                 &req.conn,
                                 prev_list,
                                 prev_t.as_ref(),
+                                prev_r.as_ref(),
+                                include_tdp,
                                 Some(&sess),
                             );
                             if let (Some(ps), Some(cur)) = (prev_sys, s.cpu_stat) {
@@ -511,6 +539,12 @@ impl RemoteHubApp {
                                     *g = Some(st);
                                 }
                             }
+                            if include_tdp
+                                && let Some(rb) = s.rapl_bundle
+                                && let Ok(mut g) = prev_rapl_w.lock()
+                            {
+                                *g = Some(rb);
+                            }
                             if !s.proc_ticks.is_empty()
                                 && let Ok(mut g) = prev_ticks_w.lock()
                             {
@@ -520,21 +554,38 @@ impl RemoteHubApp {
                         }
                         TaskTarget::Remote => {
                             let prev_sys = prev_stat_w.lock().ok().and_then(|g| *g);
-                            let s = fetch_remote_metrics_via(&req.conn, prev_sys, Some(&sess));
+                            let prev_r = if include_tdp {
+                                prev_rapl_w.lock().ok().and_then(|g| *g)
+                            } else {
+                                None
+                            };
+                            let s = fetch_remote_metrics_with_bundle(
+                                &req.conn,
+                                prev_sys,
+                                prev_r.as_ref(),
+                                include_tdp,
+                                Some(&sess),
+                            );
                             if let Some(st) = s.cpu_stat
                                 && let Ok(mut g) = prev_stat_w.lock()
                             {
                                 *g = Some(st);
                             }
+                            if include_tdp
+                                && let Some(rb) = s.rapl_bundle
+                                && let Ok(mut g) = prev_rapl_w.lock()
+                            {
+                                *g = Some(rb);
+                            }
                             s
                         }
                         TaskTarget::Local if include_procs => local_w
                             .lock()
-                            .map(|mut t| t.sample_snapshot())
+                            .map(|mut t| t.sample_snapshot_with_tdp(include_tdp))
                             .unwrap_or_default(),
                         TaskTarget::Local => local_w
                             .lock()
-                            .map(|mut t| t.sample_metrics_only())
+                            .map(|mut t| t.sample_metrics_only_with_tdp(include_tdp))
                             .unwrap_or_default(),
                     };
                     if include_procs && let Ok(mut t) = last_list_w.lock() {
@@ -549,7 +600,7 @@ impl RemoteHubApp {
                     {
                         let elapsed = tasks_epoch.elapsed().as_secs_f64();
                         if let Ok(mut h) = hist_out.lock() {
-                            h.push(elapsed, cpu_pct, ram_pct);
+                            h.push_with_tdp(elapsed, cpu_pct, ram_pct, snap.tdp_watts);
                         }
                     }
                     if snap.metrics_only {
@@ -561,6 +612,13 @@ impl RemoteHubApp {
                             g.system_cpu_pct = snap.system_cpu_pct;
                             g.load_avg = snap.load_avg;
                             g.error = snap.error;
+                            g.tdp_watts = snap.tdp_watts;
+                            g.tdp_limit_watts = snap.tdp_limit_watts;
+                            g.tdp_source = snap.tdp_source;
+                            g.tdp_detail = snap.tdp_detail;
+                            g.tdp_unavailable_reason = snap.tdp_unavailable_reason;
+                            g.rapl_sample = snap.rapl_sample;
+                            g.rapl_bundle = snap.rapl_bundle;
                         }
                     } else {
                         if let Ok(mut g) = data_out.lock() {
@@ -585,6 +643,16 @@ impl RemoteHubApp {
         };
         let audio_port_buf = cfg.connection.audio_port.to_string();
         let draft_cfg = cfg.clone();
+        let app_icon_img = egui::ColorImage::from_rgba_unmultiplied(
+            [APP_ICON_SIZE, APP_ICON_SIZE],
+            APP_ICON_RGBA,
+        );
+        let app_icon_tex = cc.egui_ctx.load_texture(
+            "deskkeep_app_icon",
+            app_icon_img,
+            egui::TextureOptions::LINEAR,
+        );
+        let kvm_shield = KvmShield::spawn();
         let mut app = Self {
             config_path,
             cfg,
@@ -610,6 +678,8 @@ impl RemoteHubApp {
             res_applied: ResConfig::default(),
             res_staged: None,
             res_confirm: None,
+            res_last_sync: None,
+            res_last_sig: (String::new(), String::new()),
             task_target: TaskTarget::Remote,
             task_sort: TaskSort::Cpu,
             task_apps_only: true,
@@ -624,6 +694,8 @@ impl RemoteHubApp {
             tasks_prev_stat,
             tasks_prev_list_stat,
             tasks_prev_ticks,
+            tasks_prev_rapl,
+            show_tdp_flag,
             local_tracker,
             tasks_epoch,
             manual_task_refresh,
@@ -639,6 +711,8 @@ impl RemoteHubApp {
             focus_main_tab: None,
             focus_settings_sec: None,
             audio_port_buf,
+            app_icon_tex,
+            kvm_shield,
         };
         app.trigger_poll(&cc.egui_ctx);
         if app.tab == MainTab::Tasks {
@@ -683,6 +757,7 @@ impl RemoteHubApp {
         self.draft_cfg.tint_opacity = self.cfg.tint_opacity;
         self.draft_cfg.always_on_top = self.cfg.always_on_top;
         self.draft_cfg.lan_audio_enabled = self.cfg.lan_audio_enabled;
+        self.draft_cfg.show_tdp_monitor = self.cfg.show_tdp_monitor;
         self.draft_cfg.poll_interval_secs = self.cfg.poll_interval_secs;
         self.draft_cfg.poll_interval_ms = self.cfg.poll_interval_ms;
         self.draft_cfg.kvm_edge = self.cfg.kvm_edge;
@@ -723,6 +798,9 @@ impl RemoteHubApp {
         }
         if let Ok(mut t) = self.tasks_prev_ticks.lock() {
             *t = None;
+        }
+        if let Ok(mut r) = self.tasks_prev_rapl.lock() {
+            *r = None;
         }
         self.task_expanded.clear();
         self.task_expanded_ver = self.task_expanded_ver.wrapping_add(1);
@@ -793,8 +871,6 @@ impl RemoteHubApp {
 
         let is_virtual = st.active_output.starts_with("Virtual");
         let is_hdmi = st.active_output == self.cfg.paths.hdmi_output;
-        let is_scaled =
-            is_hdmi && st.phys_mode != "—" && st.resolution != "—" && st.phys_mode != st.resolution;
         let panel_on = is_panel_physically_on(st.panel_xrandr_on, st.bl_power, st.bl_brightness);
 
         let edge = self.cfg.kvm_edge;
@@ -1001,13 +1077,45 @@ impl RemoteHubApp {
 
         ui.add_space(6.0);
 
-        // HDMI resolution selector: dynamic scale slider + base resolution dropdown + Apply/Revert
+        // HDMI resolution selector: auto-syncs from live xrandr on startup, on change, and every 5min
         let native_mode = effective_native_mode(&self.cfg, st);
         let fallback_native = if !native_mode.is_empty() && parse_mode_dims(&native_mode).is_some() {
             native_mode.clone()
         } else {
             "1366x768".to_string()
         };
+        let live_hdmi_mode = if !st.hdmi_active_mode.is_empty() {
+            st.hdmi_active_mode.as_str()
+        } else if is_hdmi {
+            st.phys_mode.as_str()
+        } else {
+            ""
+        };
+        let live_hdmi_res = if !st.hdmi_active_res.is_empty() {
+            st.hdmi_active_res.as_str()
+        } else if is_hdmi {
+            st.resolution.as_str()
+        } else {
+            ""
+        };
+        let live_sig = (live_hdmi_mode.to_string(), live_hdmi_res.to_string());
+        let periodic_due = self
+            .res_last_sync
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(RES_SYNC_INTERVAL_SECS));
+        let changed_remotely = self.res_last_sig != live_sig;
+        if st.ssh_online
+            && !live_hdmi_mode.is_empty()
+            && self.res_staged.is_none()
+            && self.res_confirm.is_none()
+            && (periodic_due || changed_remotely)
+            && let Some((mode, scale_idx)) =
+                infer_hdmi_res_state_with_presets(live_hdmi_mode, live_hdmi_res, &fallback_native)
+        {
+            self.res_applied = ResConfig { mode, scale_idx };
+            self.res_last_sig = live_sig;
+            self.res_last_sync = Some(Instant::now());
+        }
+
         let active_cfg = self
             .res_staged
             .clone()
@@ -1017,17 +1125,25 @@ impl RemoteHubApp {
         } else {
             active_cfg.mode.clone()
         };
-        let mut scale_idx_f = active_cfg.scale_idx.min(RES_SCALES.len() - 1) as f32;
-        let cur_scale = RES_SCALES[active_cfg.scale_idx.min(RES_SCALES.len() - 1)].0;
-        let cur_scale_lbl = RES_SCALES[active_cfg.scale_idx.min(RES_SCALES.len() - 1)].1;
-        let eff_txt = compute_scaled_dims(&selected_base, cur_scale)
-            .map(|(w, h)| format!("{w}×{h}"))
-            .unwrap_or_else(|| selected_base.replace('x', "×"));
+        let presets = scale_presets_for_base(&selected_base);
+        let cur_idx = active_cfg.scale_idx.min(presets.len() - 1);
+        let mut scale_idx_f = cur_idx as f32;
+        let cur_preset = &presets[cur_idx];
+        let cur_scale_lbl = cur_preset.label;
+        // Show exact live HDMI framebuffer when idle; preview target dimensions while staging
+        let eff_txt = if self.res_staged.is_none() && parse_mode_dims(live_hdmi_res).is_some() {
+            live_hdmi_res.replace('x', "×")
+        } else {
+            preset_effective_dims(&selected_base, cur_preset)
+                .map(|(w, h)| format!("{w}×{h}"))
+                .unwrap_or_else(|| selected_base.replace('x', "×"))
+        };
 
-        // Build dropdown options: Native + configured Alt + advertised common modes (deduped)
-        let mut mode_options: Vec<(String, String)> = vec![(
+        // Build dropdown options: (value, primary_label, secondary_dim)
+        let mut mode_options: Vec<(String, String, String)> = vec![(
             "native".to_string(),
-            format!("Native ({})", fallback_native.replace('x', "×")),
+            "Native".to_string(),
+            fallback_native.replace('x', "×"),
         )];
         let mut seen_modes: Vec<String> = vec![fallback_native.clone()];
         let alt_mode = self.cfg.paths.alt_mode.trim().to_string();
@@ -1035,10 +1151,10 @@ impl RemoteHubApp {
             && !seen_modes.iter().any(|m| m == &alt_mode)
             && (!st.ssh_online || st.alt_supported)
         {
-            let lbl = format_mode_label(&alt_mode);
             mode_options.push((
                 alt_mode.clone(),
-                format!("{lbl} ({})", alt_mode.replace('x', "×")),
+                format_mode_label(&alt_mode),
+                alt_mode.replace('x', "×"),
             ));
             seen_modes.push(alt_mode.clone());
         }
@@ -1054,12 +1170,13 @@ impl RemoteHubApp {
                     && w >= 1024
                 {
                     let lbl = format_mode_label(m);
-                    let display = if lbl == *m {
-                        m.replace('x', "×")
+                    let dim = m.replace('x', "×");
+                    let (primary, detail) = if lbl == *m {
+                        (dim, String::new())
                     } else {
-                        format!("{lbl} ({})", m.replace('x', "×"))
+                        (lbl, dim)
                     };
-                    mode_options.push((m.clone(), display));
+                    mode_options.push((m.clone(), primary, detail));
                     seen_modes.push(m.clone());
                 }
             }
@@ -1068,7 +1185,8 @@ impl RemoteHubApp {
                 if !seen_modes.iter().any(|x| x == m) {
                     mode_options.push((
                         m.to_string(),
-                        format!("{} ({})", format_mode_label(m), m.replace('x', "×")),
+                        format_mode_label(m),
+                        m.replace('x', "×"),
                     ));
                     seen_modes.push(m.to_string());
                 }
@@ -1105,22 +1223,21 @@ impl RemoteHubApp {
 
             ui.add_space(6.0);
 
-            // Snapping scale slider (1×, 1.25×, 1.5×, 2×)
+            // Snapping scale slider (1×, 1.25×, [1080p on sub-1080p 16:9], 1.5×, 2×)
             let slider_w = (ui.available_width() - 96.0).clamp(110.0, 210.0);
             ui.allocate_ui(egui::vec2(slider_w, 22.0), |ui| {
-                let (r, _key_changed) = slim_slider(
+                let (_r, _key_changed) = slim_slider(
                     ui,
                     &mut scale_idx_f,
                     0.0,
-                    (RES_SCALES.len() - 1) as f32,
+                    (presets.len() - 1) as f32,
                     1.0,
                     false,
                     p,
                 );
-                r.on_hover_text("Scale relative to base mode: 1× · 1.25× · 1.5× · 2×");
             });
-            let next_scale_idx = (scale_idx_f.round() as usize).min(RES_SCALES.len() - 1);
-            if next_scale_idx != active_cfg.scale_idx {
+            let next_scale_idx = (scale_idx_f.round() as usize).min(presets.len() - 1);
+            if next_scale_idx != cur_idx {
                 let mut c = active_cfg.clone();
                 c.scale_idx = next_scale_idx;
                 new_staged = Some(c);
@@ -1128,27 +1245,25 @@ impl RemoteHubApp {
 
             // Right-aligned base resolution dropdown
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                egui::ComboBox::from_id_salt("hdmi_base_res_combo")
-                    .selected_text(egui::RichText::new(closed_lbl).size(11.0).color(p.text))
-                    .width(84.0)
-                    .height(220.0)
-                    .show_ui(ui, |ui| {
-                        for (val, label) in &mode_options {
-                            let selected = active_cfg.mode == *val;
-                            if ui.selectable_label(selected, label).clicked()
-                                && active_cfg.mode != *val
-                            {
-                                new_staged = Some(ResConfig {
-                                    mode: val.clone(),
-                                    scale_idx: if *val == "native" {
-                                        active_cfg.scale_idx
-                                    } else {
-                                        0
-                                    },
-                                });
-                            }
-                        }
+                if let Some(val) = styled_dropdown(
+                    ui,
+                    "hdmi_base_res_combo",
+                    &active_cfg.mode,
+                    &closed_lbl,
+                    &mode_options,
+                    84.0,
+                    p,
+                ) && active_cfg.mode != val
+                {
+                    new_staged = Some(ResConfig {
+                        mode: val.clone(),
+                        scale_idx: if val == "native" {
+                            active_cfg.scale_idx
+                        } else {
+                            0
+                        },
                     });
+                }
             });
         });
 
@@ -1160,7 +1275,7 @@ impl RemoteHubApp {
             }
         }
 
-        // Contextual Windows-style Apply / Revert (or 15s Keep / Revert) bar
+        // Contextual Windows-style bar: Apply when staged; Keep / Revert only during 15s countdown
         if let Some((prev_cfg, applied_at)) = self.res_confirm.clone() {
             let elapsed = applied_at.elapsed().as_secs();
             if elapsed >= RES_CONFIRM_SECS {
@@ -1190,13 +1305,28 @@ impl RemoteHubApp {
             }
             if do_keep {
                 self.res_confirm = None;
+                self.res_last_sync = None;
                 self.set_message("Display settings kept");
             } else if do_revert {
                 self.res_confirm = None;
                 self.res_staged = None;
+                self.res_last_sync = None;
                 let use_auto = prev_cfg.mode == "native";
-                let sc = RES_SCALES[prev_cfg.scale_idx.min(RES_SCALES.len() - 1)].0;
-                let cmd = build_hdmi_res_scaled_cmd(&self.cfg, &prev_cfg.mode, use_auto, sc, 96);
+                let prev_base = if use_auto {
+                    fallback_native.as_str()
+                } else {
+                    prev_cfg.mode.as_str()
+                };
+                let prev_presets = scale_presets_for_base(prev_base);
+                let prev_p = &prev_presets[prev_cfg.scale_idx.min(prev_presets.len() - 1)];
+                let cmd = build_hdmi_res_target_cmd(
+                    &self.cfg,
+                    &prev_cfg.mode,
+                    use_auto,
+                    prev_p.ratio,
+                    prev_p.exact_dims,
+                    96,
+                );
                 let conn = self.cfg.connection.clone();
                 let sess = Arc::clone(&self.action_session);
                 self.res_applied = prev_cfg.clone();
@@ -1218,8 +1348,10 @@ impl RemoteHubApp {
             } else {
                 staged.mode.as_str()
             };
-            let (s_scale, s_lbl) = RES_SCALES[staged.scale_idx.min(RES_SCALES.len() - 1)];
-            let s_eff = compute_scaled_dims(s_base, s_scale)
+            let s_presets = scale_presets_for_base(s_base);
+            let s_p = &s_presets[staged.scale_idx.min(s_presets.len() - 1)];
+            let s_lbl = s_p.label;
+            let s_eff = preset_effective_dims(s_base, s_p)
                 .map(|(w, h)| format!("{w}×{h}"))
                 .unwrap_or_else(|| s_base.replace('x', "×"));
             ui.add_space(4.0);
@@ -1231,11 +1363,6 @@ impl RemoteHubApp {
                         .color(p.text_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let r_rev = flat_button_sized(ui, "Revert", 52.0, 21.0, false, false, p);
-                    if keyboard_activated(ui, &r_rev) {
-                        self.res_staged = None;
-                    }
                     let r_app = flat_button_sized(ui, "Apply", 52.0, 21.0, true, false, p);
                     if keyboard_activated(ui, &r_app) {
                         do_apply = true;
@@ -1245,7 +1372,14 @@ impl RemoteHubApp {
             if do_apply {
                 let prev = self.res_applied.clone();
                 let use_auto = staged.mode == "native";
-                let cmd = build_hdmi_res_scaled_cmd(&self.cfg, &staged.mode, use_auto, s_scale, 96);
+                let cmd = build_hdmi_res_target_cmd(
+                    &self.cfg,
+                    &staged.mode,
+                    use_auto,
+                    s_p.ratio,
+                    s_p.exact_dims,
+                    96,
+                );
                 let conn = self.cfg.connection.clone();
                 let sess = Arc::clone(&self.action_session);
                 self.res_applied = staged;
@@ -1424,10 +1558,28 @@ impl RemoteHubApp {
 
         ui.add_space(5.0);
 
-        // 60-second CPU & RAM dual-line graph (anchored to latest sample so it only updates on new data)
+        // 60-second CPU & RAM graph (+ optional dedicated TDP / Power row when enabled in Settings)
+        let tdp_live = if self.cfg.show_tdp_monitor {
+            self.tasks_data.lock().ok().map(|g| {
+                (
+                    g.tdp_source.clone(),
+                    g.tdp_detail.clone(),
+                    g.tdp_limit_watts,
+                    g.tdp_unavailable_reason.clone(),
+                )
+            })
+        } else {
+            None
+        };
         if let Ok(history) = self.tasks_history.lock() {
             let graph_now = history.latest().map(|s| s.time_secs).unwrap_or(now_secs);
-            usage_graph(ui, &history, graph_now, 80.0, p);
+            let meta = tdp_live.as_ref().map(|(src, detail, lim, reason)| TdpGraphMeta {
+                source: src.as_str(),
+                detail: detail.as_str(),
+                limit_watts: *lim,
+                unavailable_reason: reason.as_deref(),
+            });
+            usage_graph_with_tdp(ui, &history, graph_now, 80.0, meta, p);
         }
 
         ui.add_space(5.0);
@@ -1841,10 +1993,12 @@ impl RemoteHubApp {
                     TaskTarget::Remote => {
                         let prev = prev_list_stat_arc.lock().ok().and_then(|g| *g);
                         let prev_t = prev_ticks_arc.lock().ok().and_then(|g| g.clone());
-                        let s = fetch_remote_tasks_with_deltas(
+                        let s = fetch_remote_tasks_with_bundle(
                             &conn,
                             prev,
                             prev_t.as_ref(),
+                            None,
+                            false,
                             Some(&tel_sess),
                         );
                         if let Some(st) = s.cpu_stat {
@@ -2160,6 +2314,33 @@ impl RemoteHubApp {
                     self.save_config(&format!("Poll interval: {toast_lbl}"));
                 }
 
+                // Optional TDP / Power (W) graph row in Tasks (disabled by default)
+                let mut show_tdp = self.cfg.show_tdp_monitor;
+                settings_list_row(
+                    ui,
+                    "TDP Monitor",
+                    "Show power draw (W) graph row in Tasks",
+                    p,
+                    |ui| {
+                        toggle_switch(ui, &mut show_tdp, p);
+                    },
+                );
+                if show_tdp != self.cfg.show_tdp_monitor {
+                    self.cfg.show_tdp_monitor = show_tdp;
+                    self.show_tdp_flag.store(show_tdp, Ordering::Relaxed);
+                    if let Ok(mut r) = self.tasks_prev_rapl.lock() {
+                        *r = None;
+                    }
+                    if show_tdp {
+                        self.trigger_task_poll(ctx, false);
+                    }
+                    self.save_config(if show_tdp {
+                        "TDP monitor enabled"
+                    } else {
+                        "TDP monitor disabled"
+                    });
+                }
+
                 // Config file actions
                 let path_hint = truncate_chars(&self.config_path.to_string_lossy(), 36);
                 settings_list_row(ui, "Config File", &path_hint, p, |ui| {
@@ -2169,6 +2350,7 @@ impl RemoteHubApp {
                         let def = AppConfig::default();
                         self.cfg = def.clone();
                         self.draft_cfg = def;
+                        self.show_tdp_flag.store(self.cfg.show_tdp_monitor, Ordering::Relaxed);
                         self.audio_port_buf = self.cfg.connection.audio_port.to_string();
                         self.dwm_dirty = true;
                         self.visuals_dirty = true;
@@ -2536,10 +2718,22 @@ impl eframe::App for RemoteHubApp {
                     egui::FontId::proportional(13.0),
                     p.text,
                 );
-                let dot_x = titlebar_rect.left() + 14.0 + title_galley.size().x + 10.0;
+                let icon_sz = 19.0;
+                let icon_rect = egui::Rect::from_center_size(
+                    egui::pos2(titlebar_rect.left() + 12.0 + icon_sz * 0.5, cy),
+                    egui::vec2(icon_sz, icon_sz),
+                );
+                tp.image(
+                    self.app_icon_tex.id(),
+                    icon_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+                let title_x = icon_rect.right() + 7.0;
+                let dot_x = title_x + title_galley.size().x + 10.0;
                 let host_x = dot_x + 10.0;
                 tp.galley(
-                    egui::pos2(titlebar_rect.left() + 14.0, cy - title_galley.size().y * 0.5),
+                    egui::pos2(title_x, cy - title_galley.size().y * 0.5),
                     title_galley,
                     p.text,
                 );
@@ -2820,6 +3014,8 @@ impl eframe::App for RemoteHubApp {
 
 impl Drop for RemoteHubApp {
     fn drop(&mut self) {
+        self.kvm_shield.shutdown();
+        let _ = stop_deskflow();
         self.status_poller.shutdown();
         self.task_poller.shutdown();
         self.telemetry_session.close();
@@ -2845,6 +3041,11 @@ fn main() -> eframe::Result<()> {
         vsync: false,
         viewport: egui::ViewportBuilder::default()
             .with_title("DeskKeep")
+            .with_icon(Arc::new(egui::IconData {
+                rgba: APP_ICON_RGBA.to_vec(),
+                width: APP_ICON_SIZE as u32,
+                height: APP_ICON_SIZE as u32,
+            }))
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(true)

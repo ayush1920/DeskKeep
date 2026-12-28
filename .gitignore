@@ -1,4 +1,6 @@
 /target/
+/dist/
+/installer/Output/
 config.json
 *.local.json
 *.log

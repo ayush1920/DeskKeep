@@ -7,6 +7,7 @@
   "always_on_top": false,
   "poll_interval_secs": 3,
   "lan_audio_enabled": true,
+  "show_tdp_monitor": false,
   "kvm_edge": "Right",
   "connection": {
     "ssh_host": "user@192.168.1.100",

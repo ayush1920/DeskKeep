@@ -223,14 +223,125 @@ pub fn format_mode_label(mode: &str) -> String {
     }
 }
 
+/// Scale stop shown on the HDMI resolution slider.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScalePreset {
+    pub ratio: f32,
+    pub label: &'static str,
+    /// Exact framebuffer target emitted via `xrandr --scale-from WxH` (e.g. pure 1080p on 768p).
+    pub exact_dims: Option<(u32, u32)>,
+}
+
+/// Builds the ordered slider presets for a physical base mode.
+/// On sub-1080p 16:9 native displays (such as `1366x768`), inserts an exact `1080p`
+/// (`--scale-from 1920x1080`) stop between `1.25×` and `1.5×` when no existing multiplier hits it.
+pub fn scale_presets_for_base(base_mode: &str) -> Vec<ScalePreset> {
+    let mut presets = vec![
+        ScalePreset { ratio: 1.0, label: "1×", exact_dims: None },
+        ScalePreset { ratio: 1.25, label: "1.25×", exact_dims: None },
+        ScalePreset { ratio: 1.5, label: "1.5×", exact_dims: None },
+        ScalePreset { ratio: 2.0, label: "2×", exact_dims: None },
+    ];
+    if let Some((w, h)) = parse_mode_dims(base_mode)
+        && w < 1920
+        && h < 1080
+    {
+        let aspect = w as f32 / h as f32;
+        let is_16_9 = (aspect - (16.0 / 9.0)).abs() <= 0.03;
+        let already_hits_1080p = presets
+            .iter()
+            .any(|p| compute_scaled_dims(base_mode, p.ratio) == Some((1920, 1080)));
+        if is_16_9 && !already_hits_1080p {
+            presets.push(ScalePreset {
+                ratio: 1920.0 / w as f32,
+                label: "1080p",
+                exact_dims: Some((1920, 1080)),
+            });
+            presets.sort_by(|a, b| a.ratio.total_cmp(&b.ratio));
+        }
+    }
+    presets
+}
+
+/// Computes effective framebuffer dimensions for a `ScalePreset` on `base_mode`.
+pub fn preset_effective_dims(base_mode: &str, preset: &ScalePreset) -> Option<(u32, u32)> {
+    preset
+        .exact_dims
+        .or_else(|| compute_scaled_dims(base_mode, preset.ratio))
+}
+
+/// Infers `(base_mode_key, scale_idx)` using `scale_presets_for_base`, matching exact
+/// `--scale-from` presets (such as `1920x1080` on `1366x768`) before falling back to closest ratio.
+pub fn infer_hdmi_res_state_with_presets(
+    phys_mode: &str,
+    fb_res: &str,
+    preferred_mode: &str,
+) -> Option<(String, usize)> {
+    let (pw, _ph) = parse_mode_dims(phys_mode)?;
+    let mode = if preferred_mode.trim().is_empty()
+        || preferred_mode.trim() == "—"
+        || phys_mode.trim() == preferred_mode.trim()
+    {
+        "native".to_string()
+    } else {
+        phys_mode.trim().to_string()
+    };
+    let presets = scale_presets_for_base(phys_mode);
+    let fb_dims = parse_mode_dims(fb_res);
+    let scale_idx = fb_dims
+        .and_then(|dims| presets.iter().position(|p| p.exact_dims == Some(dims)))
+        .unwrap_or_else(|| {
+            let ratio = fb_dims
+                .map(|(fw, _)| (fw as f32 / pw as f32).clamp(0.5, 4.0))
+                .unwrap_or(1.0);
+            presets
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| (a.ratio - ratio).abs().total_cmp(&(b.ratio - ratio).abs()))
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        });
+    Some((mode, scale_idx))
+}
+
+/// Infers `(base_mode_key, scale_idx)` from live HDMI physical mode, framebuffer resolution,
+/// and preferred native EDID mode. Returns `("native", idx)` when running the preferred mode.
+pub fn infer_hdmi_res_state(
+    phys_mode: &str,
+    fb_res: &str,
+    preferred_mode: &str,
+    scales: &[(f32, &str)],
+) -> Option<(String, usize)> {
+    let (pw, _ph) = parse_mode_dims(phys_mode)?;
+    let mode = if preferred_mode.trim().is_empty()
+        || preferred_mode.trim() == "—"
+        || phys_mode.trim() == preferred_mode.trim()
+    {
+        "native".to_string()
+    } else {
+        phys_mode.trim().to_string()
+    };
+    let ratio = parse_mode_dims(fb_res)
+        .map(|(fw, _)| (fw as f32 / pw as f32).clamp(0.5, 4.0))
+        .unwrap_or(1.0);
+    let scale_idx = scales
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (a.0 - ratio).abs().total_cmp(&(b.0 - ratio).abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    Some((mode, scale_idx))
+}
+
 /// Generates the full remote shell command to switch HDMI resolution (Native or explicit mode)
-/// with optional X11 framebuffer scaling (`--scale SxS`), disable Virtual displays, wake DPMS,
-/// and re-apply `panel_mode`.
-pub fn build_hdmi_res_scaled_cmd(
+/// with either exact `--scale-from WxH` or uniform `--scale SxS`, disable Virtual displays,
+/// wake DPMS, and re-apply `panel_mode`.
+pub fn build_hdmi_res_target_cmd(
     cfg: &AppConfig,
     mode: &str,
     use_auto: bool,
     scale: f32,
+    scale_from: Option<(u32, u32)>,
     dpi: u32,
 ) -> String {
     let env = cfg.connection.remote_env_prefix();
@@ -240,13 +351,17 @@ pub fn build_hdmi_res_scaled_cmd(
     } else {
         format!("--mode {}", shell_quote(mode.trim()))
     };
-    let s = scale.clamp(0.5, 4.0);
-    let scale_flag = if (s - 1.0).abs() < 0.01 {
-        "--transform none --scale 1x1".to_string()
+    let scale_flag = if let Some((tw, th)) = scale_from {
+        format!("--transform none --scale-from {tw}x{th}")
     } else {
-        let f = format!("{s:.2}");
-        let trimmed = f.trim_end_matches('0').trim_end_matches('.');
-        format!("--transform none --scale {trimmed}x{trimmed}")
+        let s = scale.clamp(0.5, 4.0);
+        if (s - 1.0).abs() < 0.01 {
+            "--transform none --scale 1x1".to_string()
+        } else {
+            let f = format!("{s:.2}");
+            let trimmed = f.trim_end_matches('0').trim_end_matches('.');
+            format!("--transform none --scale {trimmed}x{trimmed}")
+        }
     };
     let dpi_script = cfg.paths.remote_set_dpi_script.trim();
     let dpi_tail = if dpi_script.is_empty() {
@@ -265,6 +380,19 @@ xfce4-screensaver-command -d 2>/dev/null || true
 xset s reset 2>/dev/null || true
 xset dpms force on 2>/dev/null || true"#
     )
+}
+
+/// Generates the full remote shell command to switch HDMI resolution (Native or explicit mode)
+/// with optional X11 framebuffer scaling (`--scale SxS`), disable Virtual displays, wake DPMS,
+/// and re-apply `panel_mode`.
+pub fn build_hdmi_res_scaled_cmd(
+    cfg: &AppConfig,
+    mode: &str,
+    use_auto: bool,
+    scale: f32,
+    dpi: u32,
+) -> String {
+    build_hdmi_res_target_cmd(cfg, mode, use_auto, scale, None, dpi)
 }
 
 /// Generates the full remote shell command to switch HDMI resolution (Native or Alt),
@@ -287,6 +415,8 @@ pub struct ParsedPoll {
     pub preferred_mode: String,
     pub alt_supported: bool,
     pub hdmi_modes: Vec<String>,
+    pub hdmi_active_mode: String,
+    pub hdmi_active_res: String,
     pub volume_pct: u32,
     pub muted: bool,
     pub screensaver_active: bool,
@@ -333,6 +463,8 @@ pub fn parse_poll_line(line: &str) -> ParsedPoll {
             out
         })
         .unwrap_or_default();
+    let hdmi_active_mode = parts.next().unwrap_or("").trim().to_string();
+    let hdmi_active_res = parts.next().unwrap_or("").trim().to_string();
 
     let audio_label = if sink.contains("sunshine") {
         "Moonlight"
@@ -357,6 +489,8 @@ pub fn parse_poll_line(line: &str) -> ParsedPoll {
         preferred_mode: if pref.is_empty() { "—" } else { pref }.to_string(),
         alt_supported: halt,
         hdmi_modes,
+        hdmi_active_mode,
+        hdmi_active_res,
         volume_pct: vol.min(150),
         muted,
         screensaver_active: ss,

@@ -1,5 +1,5 @@
 use crate::config::BackdropKind;
-use crate::tasks::UsageHistory;
+use crate::tasks::{UsageHistory, tdp_y_axis_max};
 use eframe::egui;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -705,6 +705,52 @@ pub fn tiny_title_btn(
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+pub fn flat_checkbox(ui: &mut egui::Ui, checked: &mut bool, p: &Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+    if keyboard_activated(ui, &resp) {
+        *checked = !*checked;
+    }
+    if ui.is_rect_visible(rect) {
+        let box_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(15.0, 15.0));
+        let fill = if *checked {
+            p.row_active
+        } else if resp.hovered() {
+            p.control_hover
+        } else {
+            p.input_bg
+        };
+        let border = if *checked || resp.has_focus() {
+            p.accent_border
+        } else {
+            p.hairline
+        };
+        let painter = ui.painter();
+        painter.rect(
+            box_rect,
+            3.0_f32,
+            fill,
+            egui::Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        if *checked {
+            let c = box_rect.center();
+            let st = egui::Stroke::new(1.8_f32, p.accent);
+            painter.line_segment(
+                [egui::pos2(c.x - 3.6, c.y + 0.1), egui::pos2(c.x - 1.0, c.y + 2.8)],
+                st,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x - 1.0, c.y + 2.8), egui::pos2(c.x + 3.9, c.y - 2.9)],
+                st,
+            );
+        }
+        if resp.has_focus() {
+            draw_focus_ring(ui, box_rect, 3.0, p);
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, p: &Palette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(36.0, 18.0), egui::Sense::click());
     if keyboard_activated(ui, &resp) {
@@ -974,6 +1020,14 @@ pub fn tree_disclosure_btn(
     (resp.on_hover_cursor(egui::CursorIcon::PointingHand), action)
 }
 
+/// Optional metadata enabling the second full-width TDP / Power (W) row in Tasks.
+pub struct TdpGraphMeta<'a> {
+    pub source: &'a str,
+    pub detail: &'a str,
+    pub limit_watts: Option<f32>,
+    pub unavailable_reason: Option<&'a str>,
+}
+
 fn draw_metric_chart(
     painter: &egui::Painter,
     outer: egui::Rect,
@@ -981,6 +1035,9 @@ fn draw_metric_chart(
     latest_text: &str,
     line_col: egui::Color32,
     pts: &[(f32, f32)],
+    y_max: f32,
+    unit: &str,
+    ref_line: Option<f32>,
     empty_hint: &str,
     p: &Palette,
 ) {
@@ -1012,8 +1069,8 @@ fn draw_metric_chart(
         p.text,
     );
 
-    // Y-axis gutter on the left for 100% / 50% / 0% parameters
-    let y_axis_w = 27.0;
+    // Y-axis gutter on the left for max / mid / 0 parameters
+    let y_axis_w = 29.0;
     let plot = egui::Rect::from_min_max(
         egui::pos2(outer.left() + 5.0 + y_axis_w, outer.top() + header_h + 3.0),
         egui::pos2(outer.right() - 7.0, outer.bottom() - 13.0),
@@ -1022,6 +1079,18 @@ fn draw_metric_chart(
         return;
     }
 
+    let safe_max = y_max.max(1.0);
+    let mid_val = safe_max * 0.5;
+    let fmt_tick = |v: f32| -> String {
+        if v <= 0.0 {
+            format!("0{unit}")
+        } else if (v - v.round()).abs() < 0.05 {
+            format!("{:.0}{unit}", v.round())
+        } else {
+            format!("{v:.1}{unit}")
+        }
+    };
+
     let grid_col = egui::Color32::from_rgba_unmultiplied(
         p.hairline.r(),
         p.hairline.g(),
@@ -1029,7 +1098,7 @@ fn draw_metric_chart(
         p.hairline.a().min(120),
     );
     let y_font = egui::FontId::proportional(8.0);
-    for (frac, lbl) in [(1.0_f32, "100%"), (0.5, "50%"), (0.0, "0%")] {
+    for (frac, val) in [(1.0_f32, safe_max), (0.5, mid_val), (0.0, 0.0)] {
         let y = plot.bottom() - frac * plot.height();
         painter.line_segment(
             [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
@@ -1038,10 +1107,28 @@ fn draw_metric_chart(
         painter.text(
             egui::pos2(plot.left() - 3.0, y),
             egui::Align2::RIGHT_CENTER,
-            lbl,
+            fmt_tick(val),
             y_font.clone(),
             p.text_faint,
         );
+    }
+
+    // Optional dashed reference line (e.g., CPU PL1 TDP limit)
+    if let Some(lim) = ref_line
+        && lim > 0.0
+        && lim <= safe_max
+    {
+        let ly = plot.bottom() - (lim / safe_max) * plot.height();
+        let ref_col = egui::Color32::from_rgba_unmultiplied(line_col.r(), line_col.g(), line_col.b(), 105);
+        let mut x = plot.left();
+        while x < plot.right() {
+            let x2 = (x + 5.0).min(plot.right());
+            painter.line_segment(
+                [egui::pos2(x, ly), egui::pos2(x2, ly)],
+                egui::Stroke::new(1.0_f32, ref_col),
+            );
+            x += 9.0;
+        }
     }
 
     // Subtle vertical mid-window guide (-30s)
@@ -1073,10 +1160,10 @@ fn draw_metric_chart(
 
     let mapped: Vec<egui::Pos2> = pts
         .iter()
-        .map(|&(x_norm, pct)| {
+        .map(|&(x_norm, val)| {
             egui::pos2(
                 plot.left() + x_norm * plot.width(),
-                plot.bottom() - (pct.clamp(0.0, 100.0) / 100.0) * plot.height(),
+                plot.bottom() - (val.clamp(0.0, safe_max) / safe_max) * plot.height(),
             )
         })
         .collect();
@@ -1114,18 +1201,40 @@ pub fn usage_graph(
     height: f32,
     p: &Palette,
 ) -> egui::Response {
+    usage_graph_with_tdp(ui, history, now_secs, height, None, p)
+}
+
+/// Renders the 60-second CPU and RAM row, and when `tdp` is `Some(...)`, increases total height
+/// and appends a dedicated full-width TDP / Power (W) row underneath.
+pub fn usage_graph_with_tdp(
+    ui: &mut egui::Ui,
+    history: &UsageHistory,
+    now_secs: f64,
+    cpu_ram_height: f32,
+    tdp: Option<TdpGraphMeta<'_>>,
+    p: &Palette,
+) -> egui::Response {
+    let gap = 6.0;
+    let tdp_h = 72.0;
+    let total_h = if tdp.is_some() {
+        cpu_ram_height + gap + tdp_h
+    } else {
+        cpu_ram_height
+    };
     let (outer, resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), total_h), egui::Sense::hover());
     if !ui.is_rect_visible(outer) {
         return resp;
     }
 
-    let gap = 6.0;
     let half_w = ((outer.width() - gap) * 0.5).max(80.0);
-    let cpu_rect = egui::Rect::from_min_size(outer.min, egui::vec2(half_w, outer.height()));
+    let cpu_rect = egui::Rect::from_min_size(outer.min, egui::vec2(half_w, cpu_ram_height));
     let ram_rect = egui::Rect::from_min_size(
         egui::pos2(cpu_rect.right() + gap, outer.top()),
-        egui::vec2((outer.right() - (cpu_rect.right() + gap)).max(80.0), outer.height()),
+        egui::vec2(
+            (outer.right() - (cpu_rect.right() + gap)).max(80.0),
+            cpu_ram_height,
+        ),
     );
 
     let cpu_latest = history
@@ -1149,6 +1258,9 @@ pub fn usage_graph(
         &cpu_latest,
         p.accent,
         &cpu_pts,
+        100.0,
+        "%",
+        None,
         "Sampling…",
         p,
     );
@@ -1159,9 +1271,60 @@ pub fn usage_graph(
         &ram_latest,
         p.dot_ok,
         &ram_pts,
+        100.0,
+        "%",
+        None,
         "Sampling…",
         p,
     );
+
+    if let Some(meta) = tdp {
+        let tdp_rect = egui::Rect::from_min_size(
+            egui::pos2(outer.left(), cpu_rect.bottom() + gap),
+            egui::vec2(outer.width(), tdp_h),
+        );
+        let is_dark = p.text.r() > 128;
+        let tdp_col = if is_dark {
+            egui::Color32::from_rgb(217, 160, 91) // muted amber
+        } else {
+            egui::Color32::from_rgb(176, 118, 42)
+        };
+        let tdp_pts = history.tdp_points(now_secs);
+        let y_max = tdp_y_axis_max(history.peak_tdp(), meta.limit_watts);
+        let title = if meta.source.is_empty() {
+            "TDP".to_string()
+        } else if meta.detail.is_empty() {
+            format!("TDP · {}", meta.source)
+        } else {
+            format!("TDP · {}  ({})", meta.source, meta.detail)
+        };
+        let latest_txt = match (history.latest_tdp(), meta.limit_watts) {
+            (Some(w), Some(lim)) if lim > 0.0 => format!("{w:.1}W / {lim:.0}W"),
+            (Some(w), _) => format!("{w:.1} W"),
+            (None, Some(lim)) if lim > 0.0 => format!("PL1 {lim:.0}W"),
+            (None, _) => "—".to_string(),
+        };
+        let empty_hint = match meta.unavailable_reason {
+            Some("rapl-permission") => {
+                "RAPL read blocked — chmod a+r /sys/class/powercap/intel-rapl:0/energy_uj"
+            }
+            Some("no-sensor") => "No power sensor available on this host",
+            _ => "Sampling…",
+        };
+        draw_metric_chart(
+            painter,
+            tdp_rect,
+            &title,
+            &latest_txt,
+            tdp_col,
+            &tdp_pts,
+            y_max,
+            "W",
+            meta.limit_watts,
+            empty_hint,
+            p,
+        );
+    }
     resp
 }
 
@@ -1239,4 +1402,192 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
         out.push('…');
         out
     }
+}
+
+/// Custom flat themed dropdown matching DeskKeep's visual tokens with an opaque elevated
+/// popup menu, right-aligned muted detail text, active indicator bar, and keyboard nav.
+///
+/// Each item in `options` is `(value, primary_label, secondary_detail)`.
+/// Returns `Some(new_value)` when the user selects a different option.
+pub fn styled_dropdown(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    selected_value: &str,
+    closed_label: &str,
+    options: &[(String, String, String)],
+    width: f32,
+    p: &Palette,
+) -> Option<String> {
+    let id = ui.make_persistent_id(id_salt);
+    let mut is_open = ui.memory(|m| m.data.get_temp::<bool>(id).unwrap_or(false));
+    let mut picked: Option<String> = None;
+
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 23.0), egui::Sense::click());
+    let clicked_toggle = keyboard_activated(ui, &resp);
+    if clicked_toggle {
+        is_open = !is_open;
+    }
+
+    // Trigger button styled to match `flat_button_sized`
+    if ui.is_rect_visible(rect) {
+        let fill = if is_open {
+            p.row_active
+        } else if resp.hovered() {
+            p.control_hover
+        } else {
+            p.control_bg
+        };
+        let border = if is_open || resp.has_focus() {
+            p.accent_border
+        } else {
+            p.hairline
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            4.0_f32,
+            fill,
+            egui::Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        let fg = if is_open { p.accent } else { p.text };
+        painter.text(
+            egui::pos2(rect.left() + 9.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            truncate_chars(closed_label, 10),
+            egui::FontId::proportional(11.0),
+            fg,
+        );
+        // Crisp custom chevron (flips upward when open)
+        let cx = rect.right() - 12.0;
+        let cy = rect.center().y;
+        let dir = if is_open { -1.0_f32 } else { 1.0_f32 };
+        let ch_stroke = egui::Stroke::new(1.3_f32, if is_open { p.accent } else { p.text_muted });
+        painter.line_segment(
+            [egui::pos2(cx - 3.2, cy - 1.5 * dir), egui::pos2(cx, cy + 1.7 * dir)],
+            ch_stroke,
+        );
+        painter.line_segment(
+            [egui::pos2(cx, cy + 1.7 * dir), egui::pos2(cx + 3.2, cy - 1.5 * dir)],
+            ch_stroke,
+        );
+        if resp.has_focus() && !is_open {
+            draw_focus_ring(ui, rect, 4.0, p);
+        }
+    }
+
+    if is_open && !options.is_empty() {
+        let is_dark = p.text.r() > 128;
+        let menu_bg = if is_dark {
+            egui::Color32::from_rgb(31, 34, 38)
+        } else {
+            egui::Color32::from_rgb(248, 248, 251)
+        };
+        let menu_border = if is_dark {
+            egui::Color32::from_rgb(56, 61, 69)
+        } else {
+            egui::Color32::from_rgb(206, 210, 218)
+        };
+        let shadow_col = if is_dark {
+            egui::Color32::from_black_alpha(135)
+        } else {
+            egui::Color32::from_black_alpha(42)
+        };
+
+        let row_h = 26.0_f32;
+        let pad_x = 5.0_f32;
+        let pad_y = 5.0_f32;
+        let menu_w = 178.0_f32.max(width);
+        let menu_h = (options.len() as f32) * row_h + pad_y * 2.0;
+
+        // Flush right-aligned below trigger; flip above if clipped by viewport bottom
+        let screen = ui.ctx().screen_rect();
+        let x = (rect.right() - menu_w).max(screen.left() + 8.0);
+        let y = if rect.bottom() + 4.0 + menu_h <= screen.bottom() - 6.0 {
+            rect.bottom() + 4.0
+        } else {
+            (rect.top() - 4.0 - menu_h).max(screen.top() + 8.0)
+        };
+        let popup_pos = egui::pos2(x, y);
+
+        let area_resp = egui::Area::new(id.with("popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(popup_pos)
+            .show(ui.ctx(), |ui| {
+                let frame = egui::Frame::NONE
+                    .fill(menu_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, menu_border))
+                    .corner_radius(6.0_f32)
+                    .inner_margin(egui::Margin::symmetric(pad_x as i8, pad_y as i8))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: shadow_col,
+                    });
+                frame.show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let inner_w = menu_w - pad_x * 2.0;
+                    for (val, primary, detail) in options {
+                        let is_sel = val == selected_value;
+                        let (rrect, rresp) = ui.allocate_exact_size(
+                            egui::vec2(inner_w, row_h),
+                            egui::Sense::click(),
+                        );
+                        if ui.is_rect_visible(rrect) {
+                            let rp = ui.painter();
+                            if is_sel {
+                                rp.rect_filled(rrect, 4.0_f32, p.row_active);
+                                // Subtle left accent bar matching DeskKeep's active state
+                                let bar = egui::Rect::from_min_max(
+                                    egui::pos2(rrect.left() + 2.0, rrect.top() + 6.0),
+                                    egui::pos2(rrect.left() + 4.5, rrect.bottom() - 6.0),
+                                );
+                                rp.rect_filled(bar, 1.2_f32, p.accent);
+                            } else if rresp.hovered() {
+                                rp.rect_filled(rrect, 4.0_f32, p.row_hover);
+                            }
+                            let left_pad = if is_sel { 11.0 } else { 9.0 };
+                            rp.text(
+                                egui::pos2(rrect.left() + left_pad, rrect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                primary,
+                                egui::FontId::proportional(11.3),
+                                if is_sel { p.accent } else { p.text },
+                            );
+                            if !detail.is_empty() {
+                                rp.text(
+                                    egui::pos2(rrect.right() - 9.0, rrect.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    detail,
+                                    egui::FontId::proportional(10.6),
+                                    if is_sel { p.text_muted } else { p.text_faint },
+                                );
+                            }
+                        }
+                        if rresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            picked = Some(val.clone());
+                            is_open = false;
+                        }
+                    }
+                });
+            });
+
+        // Close on Escape or click outside both trigger and popup
+        let esc = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let clicked_outside = !clicked_toggle
+            && ui.input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|pos| !area_resp.response.rect.contains(pos) && !rect.contains(pos))
+            });
+        if esc || clicked_outside {
+            is_open = false;
+        }
+    }
+
+    ui.memory_mut(|m| m.data.insert_temp(id, is_open));
+    let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    picked
 }

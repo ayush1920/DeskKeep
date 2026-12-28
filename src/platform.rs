@@ -4,9 +4,11 @@ use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ffi::c_void;
 use std::fs;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -406,6 +408,109 @@ pub fn open_folder(path: &Path) {
     let _ = Command::new("explorer").arg(target).spawn();
 }
 
+/// Updates or inserts `key=value` inside `[section]` of a Qt/INI settings file,
+/// preserving unrelated sections, comments, and line endings.
+pub fn upsert_ini_key(content: &str, section: &str, key: &str, value: &str) -> String {
+    let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let target_header = format!("[{section}]");
+    let key_prefix = format!("{key}=");
+    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+
+    let mut in_section = false;
+    let mut section_found = false;
+    let mut section_end = lines.len();
+    let mut updated = false;
+
+    for (i, line) in lines.iter_mut().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_section {
+                section_end = i;
+                in_section = false;
+            }
+            if trimmed == target_header {
+                in_section = true;
+                section_found = true;
+            }
+            continue;
+        }
+        if in_section && trimmed.starts_with(&key_prefix) {
+            *line = format!("{key}={value}");
+            updated = true;
+            break;
+        }
+    }
+
+    if !updated {
+        if section_found {
+            let mut insert_at = section_end;
+            while insert_at > 0 && lines[insert_at - 1].trim().is_empty() {
+                insert_at -= 1;
+            }
+            lines.insert(insert_at, format!("{key}={value}"));
+        } else {
+            if !lines.is_empty() && !lines.last().unwrap().trim().is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(target_header);
+            lines.push(format!("{key}={value}"));
+        }
+    }
+
+    let mut out = lines.join(eol);
+    if content.ends_with('\n') || out.is_empty() {
+        out.push_str(eol);
+    }
+    out
+}
+
+/// Returns a Windows Job Object handle configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+/// When closed (or when this process exits/crashes), the OS terminates every assigned child.
+pub fn create_kill_on_close_job() -> Option<usize> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(job as usize)
+    }
+}
+
+/// Assigns a raw Win32 process handle to a Job Object handle returned by `create_kill_on_close_job`.
+pub fn assign_process_handle_to_job(job: usize, process_handle: usize) -> bool {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+
+    if job == 0 || process_handle == 0 {
+        return false;
+    }
+    unsafe { AssignProcessToJobObject(job as HANDLE, process_handle as HANDLE) != 0 }
+}
+
+fn deskflow_job_handle() -> usize {
+    static DESKFLOW_JOB: OnceLock<usize> = OnceLock::new();
+    *DESKFLOW_JOB.get_or_init(|| create_kill_on_close_job().unwrap_or(0))
+}
+
 pub fn start_deskflow_with_edge(cfg: &AppConfig, edge: KvmEdge) -> String {
     let dir = cfg.paths.deskflow_config_dir.trim();
     let exe = cfg.paths.deskflow_core_exe.trim();
@@ -416,6 +521,17 @@ pub fn start_deskflow_with_edge(cfg: &AppConfig, edge: KvmEdge) -> String {
     let settings_path = PathBuf::from(dir).join("deskflow-server.conf");
     let local = cfg.paths.deskflow_local_name.trim();
     let remote = cfg.paths.deskflow_remote_name.trim();
+
+    // Deskflow 1.27 reads win32KeepForeground from [server] in deskflow-server.conf (inverted:
+    // false = grab foreground window on leave).
+    if settings_path.exists()
+        && let Ok(existing) = fs::read_to_string(&settings_path)
+    {
+        let patched = upsert_ini_key(&existing, "server", "win32KeepForeground", "false");
+        if patched != existing {
+            let _ = fs::write(&settings_path, patched);
+        }
+    }
 
     let layout = format!(
         "section: links\n\
@@ -428,7 +544,6 @@ pub fn start_deskflow_with_edge(cfg: &AppConfig, edge: KvmEdge) -> String {
          \tclipboardSharing = true\n\
          \trelativeMouseMoves = false\n\
          \tscreenSaverSync = false\n\
-         \twin32KeepForeground = false\n\
          \tswitchDelay = 50\n\
          \tkeystroke(Control+Alt+Right) = switchToScreen({remote})\n\
          \tkeystroke(Control+Alt+Left) = switchToScreen({local})\n\
@@ -448,7 +563,11 @@ pub fn start_deskflow_with_edge(cfg: &AppConfig, edge: KvmEdge) -> String {
         .args(["server", "--settings", &settings_path.to_string_lossy()])
         .spawn()
     {
-        Ok(_) => format!("KVM active · edge {}", edge.label()),
+        Ok(child) => {
+            let job = deskflow_job_handle();
+            let _ = assign_process_handle_to_job(job, child.as_raw_handle() as usize);
+            format!("KVM active · edge {}", edge.label())
+        }
         Err(e) => format!("KVM start error: {e}"),
     }
 }

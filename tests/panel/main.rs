@@ -226,3 +226,81 @@ fn panel_mode_config_roundtrip_and_legacy_default() {
     let back: AppConfig = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(back.panel_mode, PanelMode::On);
 }
+
+#[test]
+fn infer_hdmi_res_state_detects_live_scaled_and_explicit_modes() {
+    use deskkeep::panel::infer_hdmi_res_state;
+    let scales = &[(1.0, "1×"), (1.25, "1.25×"), (1.5, "1.5×"), (2.0, "2×")];
+
+    // Live IdeaPad case: 1366x768 native scaled 1.5x => 2049x1152
+    assert_eq!(
+        infer_hdmi_res_state("1366x768", "2049x1152", "1366x768", scales),
+        Some(("native".to_string(), 2))
+    );
+    // Native 1x
+    assert_eq!(
+        infer_hdmi_res_state("1366x768", "1366x768", "1366x768", scales),
+        Some(("native".to_string(), 0))
+    );
+    // Explicit 1080p at 1x
+    assert_eq!(
+        infer_hdmi_res_state("1920x1080", "1920x1080", "1366x768", scales),
+        Some(("1920x1080".to_string(), 0))
+    );
+    // Optional trailing HDMI mode/res fields parsed cleanly from poll output
+    let p = parse_poll_line(
+        "alsa_output.hdmi|HDMI-1|1366x768|2049x1152|1366x768|1|80|no|0|1|0|4|0|1366x768,1920x1080|1366x768|2049x1152",
+    );
+    assert_eq!(p.hdmi_active_mode, "1366x768");
+    assert_eq!(p.hdmi_active_res, "2049x1152");
+    assert_eq!(p.hdmi_modes, vec!["1366x768", "1920x1080"]);
+}
+
+#[test]
+fn scale_presets_insert_exact_1080p_on_768p_without_duplicating_on_720p_or_1080p() {
+    use deskkeep::panel::{
+        build_hdmi_res_target_cmd, infer_hdmi_res_state_with_presets, preset_effective_dims,
+        scale_presets_for_base,
+    };
+
+    let p768 = scale_presets_for_base("1366x768");
+    let labels: Vec<&str> = p768.iter().map(|p| p.label).collect();
+    assert_eq!(labels, vec!["1×", "1.25×", "1080p", "1.5×", "2×"]);
+    assert_eq!(preset_effective_dims("1366x768", &p768[2]), Some((1920, 1080)));
+    assert_eq!(p768[2].exact_dims, Some((1920, 1080)));
+
+    // Auto-sync snaps (1366x768, 1920x1080) straight to the 1080p stop (index 2), not 1.5×
+    assert_eq!(
+        infer_hdmi_res_state_with_presets("1366x768", "1920x1080", "1366x768"),
+        Some(("native".to_string(), 2))
+    );
+    assert_eq!(
+        infer_hdmi_res_state_with_presets("1366x768", "2049x1152", "1366x768"),
+        Some(("native".to_string(), 3))
+    );
+
+    // 720p already hits 1920x1080 at 1.5×; 1080p already IS 1920x1080 — no extra exception stop
+    let p720: Vec<&str> = scale_presets_for_base("1280x720")
+        .iter()
+        .map(|p| p.label)
+        .collect();
+    assert_eq!(p720, vec!["1×", "1.25×", "1.5×", "2×"]);
+    let p1080: Vec<&str> = scale_presets_for_base("1920x1080")
+        .iter()
+        .map(|p| p.label)
+        .collect();
+    assert_eq!(p1080, vec!["1×", "1.25×", "1.5×", "2×"]);
+
+    // Command uses exact --scale-from 1920x1080 while keeping physical --auto (1366x768)
+    let cfg = AppConfig::default();
+    let cmd = build_hdmi_res_target_cmd(
+        &cfg,
+        "native",
+        true,
+        p768[2].ratio,
+        p768[2].exact_dims,
+        96,
+    );
+    assert!(cmd.contains("--auto --transform none --scale-from 1920x1080"));
+    assert!(!cmd.contains("--mode '1920x1080'"));
+}

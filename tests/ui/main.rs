@@ -408,3 +408,43 @@ fn min_window_width_scrollbar_style_and_split_graph_anchoring() {
     });
     assert!(graph_w >= MIN_WINDOW_W - 24.0);
 }
+
+#[test]
+fn flat_checkbox_and_tdp_graph_row_expand_height_cleanly() {
+    use deskkeep::ui::{TdpGraphMeta, flat_checkbox, usage_graph_with_tdp};
+
+    let ctx = egui::Context::default();
+    let p = Palette::resolve(true, BackdropKind::Solid, 95);
+
+    // Checkbox toggles on Space
+    let mut checked = false;
+    run_frame(&ctx, vec![], |ui| {
+        let r = flat_checkbox(ui, &mut checked, &p);
+        r.request_focus();
+    });
+    run_frame(&ctx, vec![key_event(egui::Key::Space, false)], |ui| {
+        flat_checkbox(ui, &mut checked, &p);
+    });
+    assert!(checked);
+
+    // Graph row expands from 80px to 158px (80 + 6 + 72) when TDP monitor is enabled
+    let mut history = UsageHistory::default();
+    history.push_with_tdp(10.0, 15.0, 32.0, Some(18.0));
+    history.push_with_tdp(11.0, 22.0, 33.0, Some(24.5));
+    let mut h_off = 0.0_f32;
+    let mut h_on = 0.0_f32;
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            h_off = usage_graph_with_tdp(ui, &history, 11.0, 80.0, None, &p).rect.height();
+            let meta = TdpGraphMeta {
+                source: "CPU+DRAM",
+                detail: "CPU 2.5 · RAM 0.3",
+                limit_watts: Some(25.0),
+                unavailable_reason: None,
+            };
+            h_on = usage_graph_with_tdp(ui, &history, 11.0, 80.0, Some(meta), &p).rect.height();
+        });
+    });
+    assert!((h_off - 80.0).abs() < 0.5);
+    assert!((h_on - 158.0).abs() < 0.5);
+}

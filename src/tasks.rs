@@ -75,10 +75,111 @@ pub struct CpuStatSample {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RaplEnergySample {
+    pub energy_uj: u64,
+    pub max_energy_uj: u64,
+    pub time_secs: f64,
+}
+
+/// Multi-domain Linux RAPL reading captured on a single monotonic timestamp.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RaplBundle {
+    pub pkg: RaplEnergySample,
+    pub dram: Option<RaplEnergySample>,
+    pub psys: Option<RaplEnergySample>,
+}
+
+/// Computes the best real power reading from two Linux RAPL bundles.
+/// - Uses `psys` (full platform rail) only when it is readable AND `>= package-0`
+///   (guards against IdeaPad/Kaby Lake-R EC quirks where `psys < package-0`).
+/// - Otherwise sums `package-0 + dram` when DRAM is readable, reporting `"CPU+DRAM"`.
+/// - Otherwise reports `package-0` alone as `"RAPL"`.
+/// Returns `(watts, source, detail_breakdown)`.
+pub fn compute_rapl_bundle_power(
+    prev: &RaplBundle,
+    cur: &RaplBundle,
+) -> Option<(f32, String, String)> {
+    let pkg_w = compute_rapl_watts(prev.pkg, cur.pkg)?;
+    let dram_w = match (prev.dram, cur.dram) {
+        (Some(p), Some(c)) => compute_rapl_watts(p, c),
+        _ => None,
+    };
+    let psys_w = match (prev.psys, cur.psys) {
+        (Some(p), Some(c)) => compute_rapl_watts(p, c),
+        _ => None,
+    };
+
+    if let Some(sw) = psys_w
+        && sw >= pkg_w
+        && sw > 0.1
+    {
+        let detail = if let Some(dw) = dram_w {
+            format!("CPU {pkg_w:.1} · RAM {dw:.1}")
+        } else {
+            format!("CPU {pkg_w:.1}")
+        };
+        return Some((sw, "System".to_string(), detail));
+    }
+
+    if let Some(dw) = dram_w {
+        let total = (pkg_w + dw).clamp(0.0, 500.0);
+        return Some((
+            total,
+            "CPU+DRAM".to_string(),
+            format!("CPU {pkg_w:.1} · RAM {dw:.1}"),
+        ));
+    }
+
+    Some((pkg_w, "RAPL".to_string(), String::new()))
+}
+
+/// Computes package power in Watts from two Linux RAPL energy counter readings,
+/// handling counter wraparound via `max_energy_uj`.
+pub fn compute_rapl_watts(prev: RaplEnergySample, cur: RaplEnergySample) -> Option<f32> {
+    let dt = cur.time_secs - prev.time_secs;
+    if !dt.is_finite() || dt <= 0.005 {
+        return None;
+    }
+    let delta_uj = if cur.energy_uj >= prev.energy_uj {
+        cur.energy_uj - prev.energy_uj
+    } else if prev.max_energy_uj > prev.energy_uj {
+        (prev.max_energy_uj - prev.energy_uj).saturating_add(cur.energy_uj)
+    } else {
+        return None;
+    };
+    let watts = (delta_uj as f64 / 1_000_000.0) / dt;
+    if !watts.is_finite() || !(0.0..=500.0).contains(&watts) {
+        return None;
+    }
+    Some(watts as f32)
+}
+
+/// Picks a clean, stable Y-axis ceiling in Watts covering both the observed peak and optional PL1 limit.
+pub fn tdp_y_axis_max(peak_watts: f32, limit_watts: Option<f32>) -> f32 {
+    let mut target = peak_watts.max(0.0) * 1.15;
+    if let Some(lim) = limit_watts
+        && lim.is_finite()
+        && lim > 0.0
+    {
+        target = target.max(lim * 1.1);
+    }
+    for cap in [
+        15.0_f32, 25.0, 35.0, 45.0, 65.0, 85.0, 100.0, 125.0, 150.0, 200.0, 250.0, 300.0, 400.0,
+        500.0,
+    ] {
+        if target <= cap {
+            return cap;
+        }
+    }
+    500.0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UsageSample {
     pub time_secs: f64,
     pub cpu_pct: f32,
     pub ram_pct: f32,
+    pub tdp_watts: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +227,16 @@ impl UsageHistory {
     }
 
     pub fn push(&mut self, time_secs: f64, cpu_pct: f32, ram_pct: f32) {
+        self.push_with_tdp(time_secs, cpu_pct, ram_pct, None);
+    }
+
+    pub fn push_with_tdp(
+        &mut self,
+        time_secs: f64,
+        cpu_pct: f32,
+        ram_pct: f32,
+        tdp_watts: Option<f32>,
+    ) {
         if let Some(last) = self.samples.back()
             && time_secs + 0.0001 < last.time_secs
         {
@@ -135,6 +246,7 @@ impl UsageHistory {
             time_secs,
             cpu_pct: cpu_pct.clamp(0.0, 100.0),
             ram_pct: ram_pct.clamp(0.0, 100.0),
+            tdp_watts: tdp_watts.filter(|w| w.is_finite() && *w >= 0.0).map(|w| w.min(500.0)),
         };
         if let Some(last) = self.samples.back_mut()
             && (time_secs - last.time_secs).abs() < 0.05
@@ -177,6 +289,30 @@ impl UsageHistory {
             })
             .collect()
     }
+
+    /// Returns `(x_norm, tdp_watts)` for samples with a power reading inside the rolling window.
+    pub fn tdp_points(&self, now_secs: f64) -> Vec<(f32, f32)> {
+        let start = now_secs - self.window_secs;
+        self.samples
+            .iter()
+            .filter_map(|s| {
+                let w = s.tdp_watts?;
+                let x = ((s.time_secs - start) / self.window_secs).clamp(0.0, 1.0) as f32;
+                Some((x, w))
+            })
+            .collect()
+    }
+
+    pub fn latest_tdp(&self) -> Option<f32> {
+        self.samples.iter().rev().find_map(|s| s.tdp_watts)
+    }
+
+    pub fn peak_tdp(&self) -> f32 {
+        self.samples
+            .iter()
+            .filter_map(|s| s.tdp_watts)
+            .fold(0.0_f32, f32::max)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -203,6 +339,13 @@ pub struct TaskSnapshot {
     pub load_avg: String,
     pub error: Option<String>,
     pub metrics_only: bool,
+    pub tdp_watts: Option<f32>,
+    pub tdp_limit_watts: Option<f32>,
+    pub tdp_source: String,
+    pub tdp_detail: String,
+    pub tdp_unavailable_reason: Option<String>,
+    pub rapl_sample: Option<RaplEnergySample>,
+    pub rapl_bundle: Option<RaplBundle>,
 }
 
 impl TaskSnapshot {
@@ -347,20 +490,97 @@ pub fn fetch_remote_tasks_via(
     fetch_remote_tasks_with_deltas(conn, prev_stat, None, session)
 }
 
+/// Shell snippet appended to remote telemetry calls only when TDP Monitor is enabled.
+/// Priority: readable Intel/AMD RAPL (package-0 + optional dram & psys) -> hwmon -> battery.
+const REMOTE_TDP_SNIPPET: &str = r#"
+PL1=""
+for f in /sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw /sys/class/powercap/intel-rapl/intel-rapl:0/constraint_0_power_limit_uw; do
+  if [ -r "$f" ]; then PL1=$(cat "$f" 2>/dev/null); break; fi
+done
+TDP_DONE=0
+for d in /sys/class/powercap/intel-rapl:0 /sys/class/powercap/intel-rapl/intel-rapl:0 /sys/class/powercap/*; do
+  if [ -e "$d/energy_uj" ] && [ -r "$d/energy_uj" ]; then
+    EUJ=$(cat "$d/energy_uj" 2>/dev/null)
+    MUJ=$(cat "$d/max_energy_range_uj" 2>/dev/null || echo 0)
+    TS=$(awk '{print $1}' /proc/uptime 2>/dev/null || echo 0)
+    DEUJ=""; DMUJ=""; PEUJ=""; PMUJ=""
+    for dd in /sys/class/powercap/intel-rapl:0:*; do
+      if [ -r "$dd/name" ] && [ "$(cat "$dd/name" 2>/dev/null)" = "dram" ] && [ -r "$dd/energy_uj" ]; then
+        DEUJ=$(cat "$dd/energy_uj" 2>/dev/null)
+        DMUJ=$(cat "$dd/max_energy_range_uj" 2>/dev/null || echo 0)
+        break
+      fi
+    done
+    for pd in /sys/class/powercap/intel-rapl:*; do
+      if [ -r "$pd/name" ] && [ "$(cat "$pd/name" 2>/dev/null)" = "psys" ] && [ -r "$pd/energy_uj" ]; then
+        PEUJ=$(cat "$pd/energy_uj" 2>/dev/null)
+        PMUJ=$(cat "$pd/max_energy_range_uj" 2>/dev/null || echo 0)
+        break
+      fi
+    done
+    if [ -n "$EUJ" ]; then echo "__TDP__|rapl|${EUJ}|${MUJ:-0}|${PL1:-0}|${TS:-0}|${DEUJ}|${DMUJ:-0}|${PEUJ}|${PMUJ:-0}"; TDP_DONE=1; break; fi
+  fi
+done
+if [ "$TDP_DONE" -eq 0 ]; then
+  for p in /sys/class/hwmon/hwmon*/power1_input; do
+    if [ -r "$p" ]; then
+      PW=$(cat "$p" 2>/dev/null)
+      if [ -n "$PW" ] && [ "$PW" -gt 0 ] 2>/dev/null; then echo "__TDP__|hwmon|${PW}|${PL1:-0}"; TDP_DONE=1; break; fi
+    fi
+  done
+fi
+if [ "$TDP_DONE" -eq 0 ]; then
+  for b in /sys/class/power_supply/BAT*; do
+    if [ -r "$b/power_now" ]; then
+      PW=$(cat "$b/power_now" 2>/dev/null)
+      if [ -n "$PW" ] && [ "$PW" -gt 0 ] 2>/dev/null; then echo "__TDP__|battery|${PW}|${PL1:-0}"; TDP_DONE=1; break; fi
+    elif [ -r "$b/current_now" ] && [ -r "$b/voltage_now" ]; then
+      CN=$(cat "$b/current_now" 2>/dev/null)
+      VN=$(cat "$b/voltage_now" 2>/dev/null)
+      if [ -n "$CN" ] && [ -n "$VN" ] && [ "$CN" -gt 0 ] 2>/dev/null; then
+        PW=$(awk -v c="$CN" -v v="$VN" 'BEGIN{printf "%.0f", (c*v)/1000000}')
+        echo "__TDP__|battery|${PW}|${PL1:-0}"; TDP_DONE=1; break
+      fi
+    fi
+  done
+fi
+if [ "$TDP_DONE" -eq 0 ]; then
+  if [ -e /sys/class/powercap/intel-rapl:0/energy_uj ] || [ -e /sys/class/powercap/intel-rapl/intel-rapl:0/energy_uj ]; then
+    echo "__TDP__|blocked|rapl-permission|${PL1:-0}"
+  else
+    echo "__TDP__|none||${PL1:-0}"
+  fi
+fi"#;
+
 pub fn fetch_remote_metrics_via(
     conn: &ConnectionConfig,
     prev_stat: Option<CpuStatSample>,
     session: Option<&SshSession>,
 ) -> TaskSnapshot {
-    let script = r#"MEM=$(free -m 2>/dev/null | awk '/^Mem:/{print $3 "/" $2}')
+    fetch_remote_metrics_with_options(conn, prev_stat, None, false, session)
+}
+
+pub fn fetch_remote_metrics_with_options(
+    conn: &ConnectionConfig,
+    prev_stat: Option<CpuStatSample>,
+    prev_rapl: Option<RaplEnergySample>,
+    include_tdp: bool,
+    session: Option<&SshSession>,
+) -> TaskSnapshot {
+    let base = r#"MEM=$(free -m 2>/dev/null | awk '/^Mem:/{print $3 "/" $2}')
 LOAD=$(awk '{print $1}' /proc/loadavg 2>/dev/null || echo "-")
 CORES=$(nproc 2>/dev/null || echo "1")
 echo "__SYS__|${MEM:-0/0}|${LOAD}|${CORES:-1}"
 head -n 1 /proc/stat 2>/dev/null | sed 's/^/__STAT__|/'"#;
+    let script = if include_tdp {
+        format!("{base}{REMOTE_TDP_SNIPPET}")
+    } else {
+        base.to_string()
+    };
 
     let res = match session {
-        Some(s) => s.exec(conn, script),
-        None => run_ssh(conn, script),
+        Some(s) => s.exec(conn, &script),
+        None => run_ssh(conn, &script),
     };
     let out = match res {
         Ok(s) => s,
@@ -378,6 +598,33 @@ head -n 1 /proc/stat 2>/dev/null | sed 's/^/__STAT__|/'"#;
     if let (Some(prev), Some(cur)) = (prev_stat, snap.cpu_stat) {
         snap.system_cpu_pct = compute_cpu_usage_pct(prev, cur);
     }
+    if let (Some(prev_r), Some(cur_r)) = (prev_rapl, snap.rapl_sample) {
+        snap.tdp_watts = compute_rapl_watts(prev_r, cur_r);
+    }
+    snap
+}
+
+pub fn fetch_remote_metrics_with_bundle(
+    conn: &ConnectionConfig,
+    prev_stat: Option<CpuStatSample>,
+    prev_bundle: Option<&RaplBundle>,
+    include_tdp: bool,
+    session: Option<&SshSession>,
+) -> TaskSnapshot {
+    let mut snap = fetch_remote_metrics_with_options(
+        conn,
+        prev_stat,
+        prev_bundle.map(|b| b.pkg),
+        include_tdp,
+        session,
+    );
+    if let (Some(pb), Some(cb)) = (prev_bundle, snap.rapl_bundle.as_ref())
+        && let Some((w, src, detail)) = compute_rapl_bundle_power(pb, cb)
+    {
+        snap.tdp_watts = Some(w);
+        snap.tdp_source = src;
+        snap.tdp_detail = detail;
+    }
     snap
 }
 
@@ -387,17 +634,33 @@ pub fn fetch_remote_tasks_with_deltas(
     prev_ticks: Option<&HashMap<u32, u64>>,
     session: Option<&SshSession>,
 ) -> TaskSnapshot {
-    let script = r#"MEM=$(free -m 2>/dev/null | awk '/^Mem:/{print $3 "/" $2}')
+    fetch_remote_tasks_with_options(conn, prev_stat, prev_ticks, None, false, session)
+}
+
+pub fn fetch_remote_tasks_with_options(
+    conn: &ConnectionConfig,
+    prev_stat: Option<CpuStatSample>,
+    prev_ticks: Option<&HashMap<u32, u64>>,
+    prev_rapl: Option<RaplEnergySample>,
+    include_tdp: bool,
+    session: Option<&SshSession>,
+) -> TaskSnapshot {
+    let base = r#"MEM=$(free -m 2>/dev/null | awk '/^Mem:/{print $3 "/" $2}')
 LOAD=$(awk '{print $1}' /proc/loadavg 2>/dev/null || echo "-")
 CORES=$(nproc 2>/dev/null || echo "1")
 echo "__SYS__|${MEM:-0/0}|${LOAD}|${CORES:-1}"
 head -n 1 /proc/stat 2>/dev/null | sed 's/^/__STAT__|/'
 awk '{p=$0; off=0; while((i=index(p,") "))>0){off+=i+1; p=substr(p,i+2)}; split($0,hd," "); split(substr($0,off+1),b," "); if(hd[1]+0>0) print "__PT__|"hd[1]"|"b[12]+b[13]}' /proc/[0-9]*/stat 2>/dev/null
 ps -eo pid,ppid,user,%cpu,%mem,rss,comm --no-headers"#;
+    let script = if include_tdp {
+        format!("{base}{REMOTE_TDP_SNIPPET}")
+    } else {
+        base.to_string()
+    };
 
     let res = match session {
-        Some(s) => s.exec(conn, script),
-        None => run_ssh(conn, script),
+        Some(s) => s.exec(conn, &script),
+        None => run_ssh(conn, &script),
     };
     let out = match res {
         Ok(s) => s,
@@ -413,7 +676,36 @@ ps -eo pid,ppid,user,%cpu,%mem,rss,comm --no-headers"#;
     if let (Some(prev), Some(cur)) = (prev_stat, snap.cpu_stat) {
         snap.system_cpu_pct = compute_cpu_usage_pct(prev, cur);
     }
+    if let (Some(prev_r), Some(cur_r)) = (prev_rapl, snap.rapl_sample) {
+        snap.tdp_watts = compute_rapl_watts(prev_r, cur_r);
+    }
     apply_proc_cpu_deltas(&mut snap, prev_stat, prev_ticks);
+    snap
+}
+
+pub fn fetch_remote_tasks_with_bundle(
+    conn: &ConnectionConfig,
+    prev_stat: Option<CpuStatSample>,
+    prev_ticks: Option<&HashMap<u32, u64>>,
+    prev_bundle: Option<&RaplBundle>,
+    include_tdp: bool,
+    session: Option<&SshSession>,
+) -> TaskSnapshot {
+    let mut snap = fetch_remote_tasks_with_options(
+        conn,
+        prev_stat,
+        prev_ticks,
+        prev_bundle.map(|b| b.pkg),
+        include_tdp,
+        session,
+    );
+    if let (Some(pb), Some(cb)) = (prev_bundle, snap.rapl_bundle.as_ref())
+        && let Some((w, src, detail)) = compute_rapl_bundle_power(pb, cb)
+    {
+        snap.tdp_watts = Some(w);
+        snap.tdp_source = src;
+        snap.tdp_detail = detail;
+    }
     snap
 }
 
@@ -444,6 +736,79 @@ pub fn parse_remote_tasks_output(out: &str) -> TaskSnapshot {
         }
         if let Some(stat_line) = trimmed.strip_prefix("__STAT__|") {
             snap.cpu_stat = parse_proc_stat(stat_line);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("__TDP__|") {
+            let mut parts = rest.split('|');
+            let kind = parts.next().unwrap_or("");
+            match kind {
+                "rapl" => {
+                    let energy_uj = parts.next().and_then(|v| v.parse::<u64>().ok());
+                    let max_energy_uj = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    let pl1_uw = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    let ts = parts.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+                    let dram_e = parts.next().and_then(|v| v.parse::<u64>().ok());
+                    let dram_max = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    let psys_e = parts.next().and_then(|v| v.parse::<u64>().ok());
+                    let psys_max = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    if pl1_uw > 0 {
+                        snap.tdp_limit_watts = Some(pl1_uw as f32 / 1_000_000.0);
+                    }
+                    if let Some(euj) = energy_uj
+                        && ts > 0.0
+                    {
+                        let pkg = RaplEnergySample {
+                            energy_uj: euj,
+                            max_energy_uj,
+                            time_secs: ts,
+                        };
+                        let dram = dram_e.map(|e| RaplEnergySample {
+                            energy_uj: e,
+                            max_energy_uj: dram_max,
+                            time_secs: ts,
+                        });
+                        let psys = psys_e.map(|e| RaplEnergySample {
+                            energy_uj: e,
+                            max_energy_uj: psys_max,
+                            time_secs: ts,
+                        });
+                        snap.rapl_sample = Some(pkg);
+                        snap.rapl_bundle = Some(RaplBundle { pkg, dram, psys });
+                        snap.tdp_source = "RAPL".to_string();
+                        snap.tdp_unavailable_reason = None;
+                    }
+                }
+                "hwmon" | "battery" => {
+                    let power_uw = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    let pl1_uw = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    if pl1_uw > 0 {
+                        snap.tdp_limit_watts = Some(pl1_uw as f32 / 1_000_000.0);
+                    }
+                    if power_uw > 0 {
+                        let w = (power_uw as f32 / 1_000_000.0).clamp(0.0, 500.0);
+                        snap.tdp_watts = Some(w);
+                        snap.tdp_source = if kind == "hwmon" { "hwmon" } else { "Battery" }.to_string();
+                        snap.tdp_unavailable_reason = None;
+                    }
+                }
+                "blocked" => {
+                    let reason = parts.next().unwrap_or("rapl-permission");
+                    let pl1_uw = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    if pl1_uw > 0 {
+                        snap.tdp_limit_watts = Some(pl1_uw as f32 / 1_000_000.0);
+                    }
+                    snap.tdp_source = "RAPL".to_string();
+                    snap.tdp_unavailable_reason = Some(reason.to_string());
+                }
+                _ => {
+                    let _ = parts.next();
+                    let pl1_uw = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    if pl1_uw > 0 {
+                        snap.tdp_limit_watts = Some(pl1_uw as f32 / 1_000_000.0);
+                    }
+                    snap.tdp_unavailable_reason = Some("no-sensor".to_string());
+                }
+            }
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("__PT__|") {
@@ -480,15 +845,300 @@ pub fn parse_remote_tasks_output(out: &str) -> TaskSnapshot {
     snap
 }
 
+/// Zero-dependency native Windows PDH reader for `\Energy Meter(RAPL_Package0_PKG)\Power`
+/// (with fallbacks to `\Energy Meter(_Total)\Power` and `\Power Meter(_Total)\Power`).
+#[cfg(windows)]
+struct WinPdhPowerMeter {
+    query: isize,
+    counter: isize,
+    source: &'static str,
+    primed: bool,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct PdhFmtCounterValue {
+    status: u32,
+    _pad: u32,
+    double_value: f64,
+}
+
+#[cfg(windows)]
+#[link(name = "pdh")]
+unsafe extern "system" {
+    fn PdhOpenQueryW(data_source: *const u16, user_data: usize, query: *mut isize) -> u32;
+    fn PdhAddEnglishCounterW(
+        query: isize,
+        counter_path: *const u16,
+        user_data: usize,
+        counter: *mut isize,
+    ) -> u32;
+    fn PdhCollectQueryData(query: isize) -> u32;
+    fn PdhGetFormattedCounterValue(
+        counter: isize,
+        format: u32,
+        counter_type: *mut u32,
+        value: *mut PdhFmtCounterValue,
+    ) -> u32;
+    fn PdhCloseQuery(query: isize) -> u32;
+}
+
+#[cfg(windows)]
+impl WinPdhPowerMeter {
+    fn open() -> Option<Self> {
+        let mut query: isize = 0;
+        if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } != 0 || query == 0 {
+            return None;
+        }
+        for (path, source) in [
+            ("\\Energy Meter(RAPL_Package0_PKG)\\Power", "RAPL"),
+            ("\\Energy Meter(_Total)\\Power", "Energy Meter"),
+            ("\\Power Meter(_Total)\\Power", "Power Meter"),
+        ] {
+            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut counter: isize = 0;
+            if unsafe { PdhAddEnglishCounterW(query, wide.as_ptr(), 0, &mut counter) } == 0
+                && counter != 0
+            {
+                let mut meter = Self {
+                    query,
+                    counter,
+                    source,
+                    primed: false,
+                };
+                // Prime baseline sample so the next call returns a live wattage immediately
+                let _ = meter.sample_watts();
+                return Some(meter);
+            }
+        }
+        unsafe {
+            let _ = PdhCloseQuery(query);
+        }
+        None
+    }
+
+    fn sample_watts(&mut self) -> Option<f32> {
+        const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+        if unsafe { PdhCollectQueryData(self.query) } != 0 {
+            return None;
+        }
+        let mut val = PdhFmtCounterValue {
+            status: 0,
+            _pad: 0,
+            double_value: 0.0,
+        };
+        let mut ctype: u32 = 0;
+        let rc = unsafe {
+            PdhGetFormattedCounterValue(self.counter, PDH_FMT_DOUBLE, &mut ctype, &mut val)
+        };
+        let was_primed = self.primed;
+        self.primed = true;
+        if !was_primed || rc != 0 || (val.status != 0 && val.status != 1) {
+            return None;
+        }
+        // Windows Energy/Power Meter counters report milliwatts
+        let watts = val.double_value / 1000.0;
+        if !watts.is_finite() || !(0.0..=500.0).contains(&watts) {
+            return None;
+        }
+        Some(watts as f32)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinPdhPowerMeter {
+    fn drop(&mut self) {
+        if self.query != 0 {
+            unsafe {
+                let _ = PdhCloseQuery(self.query);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct SystemBatteryState {
+    ac_on_line: u8,
+    battery_present: u8,
+    charging: u8,
+    discharging: u8,
+    spare1: [u8; 3],
+    tag: u8,
+    max_capacity: u32,
+    remaining_capacity: u32,
+    rate: i32,
+    estimated_time: u32,
+    default_alert1: u32,
+    default_alert2: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "powrprof")]
+unsafe extern "system" {
+    fn CallNtPowerInformation(
+        information_level: u32,
+        input_buffer: *const std::ffi::c_void,
+        input_buffer_length: u32,
+        output_buffer: *mut std::ffi::c_void,
+        output_buffer_length: u32,
+    ) -> i32;
+}
+
+/// Returns true whole-system discharge power in Watts when unplugged on battery.
+#[cfg(windows)]
+fn query_local_battery_discharge_watts() -> Option<f32> {
+    const SYSTEM_BATTERY_STATE_LEVEL: u32 = 5;
+    let mut st = SystemBatteryState {
+        ac_on_line: 1,
+        battery_present: 0,
+        charging: 0,
+        discharging: 0,
+        spare1: [0; 3],
+        tag: 0,
+        max_capacity: 0,
+        remaining_capacity: 0,
+        rate: 0,
+        estimated_time: 0,
+        default_alert1: 0,
+        default_alert2: 0,
+    };
+    let status = unsafe {
+        CallNtPowerInformation(
+            SYSTEM_BATTERY_STATE_LEVEL,
+            std::ptr::null(),
+            0,
+            (&mut st as *mut SystemBatteryState).cast(),
+            std::mem::size_of::<SystemBatteryState>() as u32,
+        )
+    };
+    if status != 0 || st.ac_on_line != 0 || st.battery_present == 0 || st.discharging == 0 {
+        return None;
+    }
+    if st.rate == i32::MIN {
+        return None;
+    }
+    let mw = (st.rate as i64).abs() as f64;
+    let w = mw / 1000.0;
+    if !w.is_finite() || !(0.5..=500.0).contains(&w) {
+        return None;
+    }
+    Some(w as f32)
+}
+
 #[derive(Default)]
 pub struct LocalSysTracker {
     prev_sys: Option<(u64, u64)>, // (total_100ns, idle_100ns)
     prev_procs: HashMap<u32, u64>, // pid -> (kernel+user)_100ns
     prev_wall: Option<std::time::Instant>,
+    #[cfg(windows)]
+    power_meter: Option<WinPdhPowerMeter>,
+    #[cfg(windows)]
+    power_probe_done: bool,
+    #[cfg(windows)]
+    has_nvidia_smi: Option<bool>,
+    #[cfg(windows)]
+    last_gpu_poll: Option<std::time::Instant>,
+    #[cfg(windows)]
+    cached_gpu_watts: Option<f32>,
 }
 
 impl LocalSysTracker {
+    #[cfg(windows)]
+    fn read_nvidia_gpu_watts(&mut self) -> Option<f32> {
+        if self.has_nvidia_smi == Some(false) {
+            return None;
+        }
+        let due = self
+            .last_gpu_poll
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
+        if !due {
+            return self.cached_gpu_watts;
+        }
+        self.last_gpu_poll = Some(std::time::Instant::now());
+        let out = hidden_cmd("nvidia-smi")
+            .args(["--query-gpu=power.draw", "--format=csv,noheader,nounits"])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                self.has_nvidia_smi = Some(true);
+                let txt = String::from_utf8_lossy(&o.stdout);
+                let sum: f32 = txt
+                    .lines()
+                    .filter_map(|l| l.trim().parse::<f32>().ok())
+                    .filter(|w| w.is_finite() && (0.0..=500.0).contains(w))
+                    .sum();
+                let res = if sum > 0.0 || txt.lines().any(|l| l.trim().parse::<f32>().is_ok()) {
+                    Some(sum)
+                } else {
+                    None
+                };
+                self.cached_gpu_watts = res;
+                res
+            }
+            _ => {
+                self.has_nvidia_smi = Some(false);
+                self.cached_gpu_watts = None;
+                None
+            }
+        }
+    }
+
+    fn read_local_tdp(
+        &mut self,
+        include_tdp: bool,
+    ) -> (Option<f32>, String, String, Option<String>) {
+        if !include_tdp {
+            return (None, String::new(), String::new(), None);
+        }
+        #[cfg(windows)]
+        {
+            // When unplugged on battery, report true whole-system discharge power
+            if let Some(bat_w) = query_local_battery_discharge_watts() {
+                return (Some(bat_w), "Battery".to_string(), "Full system".to_string(), None);
+            }
+            if !self.power_probe_done {
+                self.power_meter = WinPdhPowerMeter::open();
+                self.power_probe_done = true;
+            }
+            let cpu_w = self.power_meter.as_mut().and_then(|m| m.sample_watts());
+            let cpu_src = self
+                .power_meter
+                .as_ref()
+                .map(|m| m.source)
+                .unwrap_or("RAPL");
+            let gpu_w = self.read_nvidia_gpu_watts();
+
+            match (cpu_w, gpu_w) {
+                (Some(c), Some(g)) => (
+                    Some((c + g).clamp(0.0, 500.0)),
+                    "CPU+GPU".to_string(),
+                    format!("CPU {c:.1} · GPU {g:.1}"),
+                    None,
+                ),
+                (Some(c), None) => (Some(c), cpu_src.to_string(), String::new(), None),
+                (None, Some(g)) => (Some(g), "GPU".to_string(), String::new(), None),
+                (None, None) => {
+                    let reason = if self.power_meter.as_ref().is_some_and(|m| !m.primed) {
+                        "sampling"
+                    } else {
+                        "no-sensor"
+                    };
+                    (None, String::new(), String::new(), Some(reason.to_string()))
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            (None, String::new(), String::new(), Some("no-sensor".to_string()))
+        }
+    }
+
     pub fn sample_metrics_only(&mut self) -> TaskSnapshot {
+        self.sample_metrics_only_with_tdp(false)
+    }
+
+    pub fn sample_metrics_only_with_tdp(&mut self, include_tdp: bool) -> TaskSnapshot {
         let (total_mb, used_mb) = query_local_memory_mb();
         let cpu_cores = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
@@ -504,6 +1154,8 @@ impl LocalSysTracker {
         if cur_sys.is_some() {
             self.prev_sys = cur_sys;
         }
+        let (tdp_watts, tdp_source, tdp_detail, tdp_unavailable_reason) =
+            self.read_local_tdp(include_tdp);
 
         TaskSnapshot {
             mem_total_mb: total_mb,
@@ -513,11 +1165,19 @@ impl LocalSysTracker {
             system_cpu_pct: sys_cpu_pct,
             load_avg: format!("{cpu_cores}c"),
             metrics_only: true,
+            tdp_watts,
+            tdp_source,
+            tdp_detail,
+            tdp_unavailable_reason,
             ..Default::default()
         }
     }
 
     pub fn sample_snapshot(&mut self) -> TaskSnapshot {
+        self.sample_snapshot_with_tdp(false)
+    }
+
+    pub fn sample_snapshot_with_tdp(&mut self, include_tdp: bool) -> TaskSnapshot {
         let now = std::time::Instant::now();
         let wall_100ns = self
             .prev_wall
@@ -540,6 +1200,8 @@ impl LocalSysTracker {
         if cur_sys.is_some() {
             self.prev_sys = cur_sys;
         }
+        let (tdp_watts, tdp_source, tdp_detail, tdp_unavailable_reason) =
+            self.read_local_tdp(include_tdp);
 
         let mut snap = query_local_processes_win32(wall_100ns, &mut self.prev_procs);
         if snap.entries.is_empty() && snap.error.is_none() {
@@ -553,6 +1215,10 @@ impl LocalSysTracker {
         snap.system_cpu_pct = sys_cpu_pct;
         snap.cpu_stat = cur_sys.map(|(total, idle)| CpuStatSample { total, idle });
         snap.load_avg = format!("{cpu_cores}c");
+        snap.tdp_watts = tdp_watts;
+        snap.tdp_source = tdp_source;
+        snap.tdp_detail = tdp_detail;
+        snap.tdp_unavailable_reason = tdp_unavailable_reason;
         snap
     }
 }

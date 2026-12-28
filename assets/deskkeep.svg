@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="190 190 644 644" width="1024" height="1024" fill="none">
+  <defs>
+    <!-- Outer frosted squircle bezel -->
+    <!-- Recessed dark inner square -->
+    <!-- Penguin body & soft head sheen -->
+    <linearGradient id="penguinBody" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#323841" />
+      <stop offset="32%" stop-color="#1D2229" />
+      <stop offset="100%" stop-color="#111419" />
+    </linearGradient>
+    <radialGradient id="headSheen" cx="50%" cy="22%" r="52%">
+      <stop offset="0%" stop-color="#57606B" stop-opacity="0.8" />
+      <stop offset="55%" stop-color="#363C44" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#1A1E24" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="bellyGrad" cx="50%" cy="56%" r="56%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="72%" stop-color="#EFF2F7" />
+      <stop offset="100%" stop-color="#CFD6E0" />
+    </radialGradient>
+    <!-- Headphones -->
+    <linearGradient id="bandOuter" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#588FC0" />
+      <stop offset="28%" stop-color="#76A9D6" />
+      <stop offset="50%" stop-color="#8ABAE3" />
+      <stop offset="72%" stop-color="#76A9D6" />
+      <stop offset="100%" stop-color="#588FC0" />
+    </linearGradient>
+    <linearGradient id="cupInner" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4A6F94" />
+      <stop offset="55%" stop-color="#314B66" />
+      <stop offset="100%" stop-color="#223447" />
+    </linearGradient>
+    <linearGradient id="cupOuterL" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#86B9E6" />
+      <stop offset="55%" stop-color="#6095C7" />
+      <stop offset="100%" stop-color="#3C6B96" />
+    </linearGradient>
+    <linearGradient id="cupOuterR" x1="1" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#86B9E6" />
+      <stop offset="55%" stop-color="#6095C7" />
+      <stop offset="100%" stop-color="#3C6B96" />
+    </linearGradient>
+    <!-- Beak -->
+    <linearGradient id="beakTop" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F6CE8E" />
+      <stop offset="48%" stop-color="#E7AA5B" />
+      <stop offset="100%" stop-color="#C9843B" />
+    </linearGradient>
+    <linearGradient id="beakBot" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#BA7835" />
+      <stop offset="100%" stop-color="#9A5F28" />
+    </linearGradient>
+    <!-- Linked dual displays -->
+    <linearGradient id="blueFrame" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4A6783" />
+      <stop offset="100%" stop-color="#2E455B" />
+    </linearGradient>
+    <linearGradient id="blueFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#76ACE0" />
+      <stop offset="100%" stop-color="#6298CB" />
+    </linearGradient>
+    <linearGradient id="amberFrame" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#84643E" />
+      <stop offset="100%" stop-color="#584026" />
+    </linearGradient>
+    <linearGradient id="amberFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#E5AE6A" />
+      <stop offset="100%" stop-color="#CE924C" />
+    </linearGradient>
+    <linearGradient id="bridgeGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7BB0E0" />
+      <stop offset="50%" stop-color="#BCC8D4" />
+      <stop offset="100%" stop-color="#E3AD6A" />
+    </linearGradient>
+    <!-- Soft ambient glow filters -->
+    <filter id="glowBlue" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="20" result="b1" />
+      <feGaussianBlur in="SourceGraphic" stdDeviation="7" result="b2" />
+      <feMerge>
+        <feMergeNode in="b1" />
+        <feMergeNode in="b2" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+    <filter id="glowAmber" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="20" result="b1" />
+      <feGaussianBlur in="SourceGraphic" stdDeviation="7" result="b2" />
+      <feMerge>
+        <feMergeNode in="b1" />
+        <feMergeNode in="b2" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+    <filter id="softShadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="8" />
+    </filter>
+  </defs>
+  <!-- Outer frosted squircle (no background outside) -->
+  <!-- Subtle outer recessed ring -->
+  <!-- Soft flipper/body shadow cast onto recessed badge -->
+  <!-- Headphone headband (inner dark arch + bright outer arch) -->
+  <path d="M350 412C350 296 420 242 512 242C604 242 674 296 674 412" stroke="#2D4660" stroke-width="34" stroke-linecap="round" />
+  <path d="M348 394C348 286 420 236 512 236C604 236 676 286 676 394" stroke="url(#bandOuter)" stroke-width="18" stroke-linecap="round" />
+  <!-- Penguin body silhouette -->
+  <path d="M512 276C430 276 382 332 374 418C368 478 340 520 314 574C294 614 282 652 292 672H732C742 652 730 614 710 574C684 520 656 478 650 418C642 332 594 276 512 276Z" fill="url(#penguinBody)" />
+  <!-- Soft head crown sheen -->
+  <ellipse cx="512" cy="356" rx="108" ry="74" fill="url(#headSheen)" />
+  <!-- Headphone ear cups -->
+  <rect x="342" y="362" width="38" height="118" rx="19" fill="url(#cupInner)" />
+  <path d="M344 374C320 382 316 456 344 468Z" fill="url(#cupOuterL)" />
+  <rect x="644" y="362" width="38" height="118" rx="19" fill="url(#cupInner)" />
+  <path d="M680 374C704 382 708 456 680 468Z" fill="url(#cupOuterR)" />
+  <!-- White face lobes & rounded belly -->
+  <path d="M512 426C494 374 446 364 422 384C396 406 398 468 424 504C392 544 366 604 366 688C366 742 426 762 512 762C598 762 658 742 658 688C658 604 632 544 600 504C626 468 628 406 602 384C578 364 530 374 512 426Z" fill="url(#bellyGrad)" />
+  <!-- Subtle shadow under beak -->
+  <ellipse cx="512" cy="500" rx="46" ry="16" fill="#000000" opacity="0.13" filter="url(#softShadow)" />
+  <!-- Eyes -->
+  <ellipse cx="456" cy="426" rx="16.5" ry="21.5" fill="#181C22" />
+  <ellipse cx="568" cy="426" rx="16.5" ry="21.5" fill="#181C22" />
+  <ellipse cx="451" cy="415" rx="4.5" ry="6" fill="#FFFFFF" opacity="0.92" />
+  <ellipse cx="563" cy="415" rx="4.5" ry="6" fill="#FFFFFF" opacity="0.92" />
+  <!-- Cute rounded-diamond beak -->
+  <path d="M460 468C480 482 544 482 564 468C554 488 532 504 512 504C492 504 470 488 460 468Z" fill="url(#beakBot)" />
+  <path d="M512 438C496 438 462 456 460 468C478 481 546 481 564 468C562 456 528 438 512 438Z" fill="url(#beakTop)" />
+  <path d="M490 452C498 446 526 446 534 452" stroke="#FCE2B6" stroke-opacity="0.6" stroke-width="3" stroke-linecap="round" />
+  <!-- Soft colored ambient glow on penguin belly behind displays -->
+  <path d="M250 618L470 618C486 618 494 632 494 648L482 764C480 780 468 790 452 790H278C262 790 250 778 248 762L236 646C234 630 242 618 250 618Z" fill="#5A9AD4" opacity="0.22" filter="url(#glowBlue)" />
+  <path d="M774 618L554 618C538 618 530 632 530 648L542 764C544 780 556 790 572 790H746C762 790 774 778 776 762L788 646C790 630 782 618 774 618Z" fill="#E39D4A" opacity="0.24" filter="url(#glowAmber)" />
+  <!-- Left display (perspective-tapered, slate-blue glowing rim) -->
+  <path d="M262 618H456C472 618 482 630 482 646L470 762C468 778 456 790 440 790H282C266 790 254 778 252 762L240 646C238 630 248 618 262 618Z" fill="url(#blueFrame)" stroke="#6FA8DC" stroke-width="6" filter="url(#glowBlue)" />
+  <path d="M262 618H456C472 618 482 630 482 646L470 762C468 778 456 790 440 790H282C266 790 254 778 252 762L240 646C238 630 248 618 262 618Z" fill="url(#blueFrame)" stroke="#88BCF0" stroke-width="4.5" />
+  <path d="M278 638H442C452 638 459 646 458 656L449 748C448 758 440 766 430 766H294C284 766 276 758 275 748L266 656C265 646 271 638 278 638Z" fill="url(#blueFill)" stroke="#AED3F5" stroke-width="4.5" />
+  <!-- Right display (perspective-tapered, warm-amber glowing rim) -->
+  <path d="M762 618H568C552 618 542 630 542 646L554 762C556 778 568 790 584 790H742C758 790 770 778 772 762L784 646C786 630 776 618 762 618Z" fill="url(#amberFrame)" stroke="#E4A65C" stroke-width="6" filter="url(#glowAmber)" />
+  <path d="M762 618H568C552 618 542 630 542 646L554 762C556 778 568 790 584 790H742C758 790 770 778 772 762L784 646C786 630 776 618 762 618Z" fill="url(#amberFrame)" stroke="#F0BD79" stroke-width="4.5" />
+  <path d="M746 638H582C572 638 565 646 566 656L575 748C576 758 584 766 594 766H730C740 766 748 758 749 748L758 656C759 646 753 638 746 638Z" fill="url(#amberFill)" stroke="#FAD69D" stroke-width="4.5" />
+  <!-- Glowing horizontal bridge cleanly linking the two displays -->
+  <rect x="468" y="692" width="88" height="20" rx="10" fill="url(#bridgeGrad)" filter="url(#softShadow)" />
+  <rect x="470" y="696" width="84" height="12" rx="6" fill="url(#bridgeGrad)" />
+</svg>

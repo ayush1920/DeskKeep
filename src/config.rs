@@ -240,6 +240,8 @@ pub struct AppConfig {
     /// When `0` (legacy config), derived automatically from `poll_interval_secs * 1000`.
     pub poll_interval_ms: u64,
     pub lan_audio_enabled: bool,
+    /// Optional 60s TDP / power-draw (W) graph row in Tasks (disabled by default).
+    pub show_tdp_monitor: bool,
     pub kvm_edge: KvmEdge,
     pub panel_mode: PanelMode,
     pub connection: ConnectionConfig,
@@ -260,6 +262,7 @@ impl Default for AppConfig {
             poll_interval_secs: 3,
             poll_interval_ms: 3000,
             lan_audio_enabled: true,
+            show_tdp_monitor: false,
             kvm_edge: KvmEdge::Right,
             panel_mode: PanelMode::Auto,
             connection: ConnectionConfig::default(),
