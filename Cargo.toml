@@ -1,10 +1,10 @@
 [package]
-name = "desklink"
+name = "deskkeep"
 version = "0.1.0"
 edition = "2024"
 description = "Native Rust Windows control hub for any remote Linux workstation — streaming, KVM, LAN audio, task manager & Mica/Acrylic UI"
 license = "MIT"
-repository = "https://github.com/ayush1920/DeskLink"
+repository = "https://github.com/ayush1920/DeskKeep"
 
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
@@ -13,7 +13,7 @@ cpal = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 raw-window-handle = "0.6"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Networking_WinSock", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = 3

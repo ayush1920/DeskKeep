@@ -1,5 +1,5 @@
 {
-  "app_title": "DeskLink",
+  "app_title": "DeskKeep",
   "theme_dark": true,
   "backdrop": "Mica",
   "acrylic_blur": "Light",
@@ -30,8 +30,8 @@
     "remote_set_dpi_script": "/usr/local/bin/set-dpi.sh",
     "hdmi_output": "HDMI-1",
     "internal_output": "eDP-1",
-    "native_mode": "1366x768",
-    "native_label": "Native (768p)",
+    "native_mode": "",
+    "native_label": "",
     "alt_mode": "1920x1080",
     "alt_label": "1080p"
   },

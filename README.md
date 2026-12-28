@@ -1,6 +1,6 @@
-# DeskLink
+# DeskKeep
 
-**DeskLink** is a lightweight, native Rust desktop utility for Windows 11 (`eframe` / `egui` + `cpal` + Win32 Mica/Acrylic) that controls **any remote Linux machine** from one static, scrollbar-free panel.
+**DeskKeep** is a lightweight, native Rust desktop utility for Windows 11 (`eframe` / `egui` + `cpal` + Win32 Mica/Acrylic) that controls **any remote Linux machine** from one static, scrollbar-free panel.
 
 It combines display/Moonlight stream mode switching, Deskflow KVM edge & toggle control, a zero-overhead WASAPI LAN PCM audio receiver, a Remote/Local Task Manager, and a generic JSON-driven Settings panel with zero hardcoded host details.
 
@@ -35,14 +35,28 @@ It combines display/Moonlight stream mode switching, Deskflow KVM edge & toggle 
 ```powershell
 cargo build --release
 ```
-The compiled binary is written to `target\release\desklink.exe`.
+The compiled binary is written to `target\release\deskkeep.exe`.
 
 ### Initialize Configuration
 Generate a clean default config file (no personal data or paths baked in):
 ```powershell
-.\desklink.exe --init-config
+.\deskkeep.exe --init-config
 ```
-By default this writes `%APPDATA%\desklink\config.json`. See [`config.example.json`](config.example.json) for all fields.
+By default this writes `%APPDATA%\deskkeep\config.json`. See [`config.example.json`](config.example.json) for all fields.
+
+### Keyboard Shortcuts
+| Key | Action |
+| --- | --- |
+| `Tab` / `Shift+Tab` | Move focus across all controls with a visible focus ring |
+| `Enter` / `Space` | Activate focused tab, mode row, button, toggle, or kill action |
+| `←` / `→` (or `↓` / `↑`) | Step focused **Volume** or **Tint Opacity** slider by **`±2%`** (`Shift` = `±10%`, `Home`/`End` = min/max); switch focused tabs/sub-tabs |
+| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Jump to **Hub** / **Tasks** / **Settings** |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Cycle primary tabs |
+| `F5` / `Ctrl+R` | Refresh status or process list |
+| `Ctrl+F` *(Tasks)* | Focus process filter input |
+| `PageUp` / `PageDown` *(Tasks)* | Previous / next process page |
+| `Ctrl+S` *(Settings)* | Save & Apply connection or apps settings |
+| `Esc` | Cancel armed **Kill** confirm, clear focused filter, or unfocus input |
 
 ### CLI Options
 | Flag | Description |

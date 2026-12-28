@@ -1,9 +1,16 @@
 use crate::config::BackdropKind;
+use crate::tasks::UsageHistory;
 use eframe::egui;
 
-pub const TASKS_PER_PAGE: usize = 10;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TreeAction {
+    None,
+    Toggle,
+    Expand,
+    Collapse,
+}
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MainTab {
     Hub,
     Tasks,
@@ -323,8 +330,45 @@ pub fn section_label(ui: &mut egui::Ui, text: &str, p: &Palette) {
     ui.label(egui::RichText::new(text).size(10.0).color(p.text_faint));
 }
 
+pub fn draw_focus_ring(ui: &egui::Ui, rect: egui::Rect, radius: f32, p: &Palette) {
+    ui.painter().rect_stroke(
+        rect.expand(1.0),
+        radius + 1.0,
+        egui::Stroke::new(1.5_f32, p.accent),
+        egui::StrokeKind::Outside,
+    );
+}
+
+/// True on mouse click or when focused widget receives unmodified Enter / Space.
+pub fn keyboard_activated(ui: &egui::Ui, resp: &egui::Response) -> bool {
+    if resp.clicked() {
+        return true;
+    }
+    if resp.has_focus() {
+        return ui.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+        });
+    }
+    false
+}
+
 pub fn nav_tab(ui: &mut egui::Ui, tab: MainTab, active: bool, width: f32, p: &Palette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::click());
+    if resp.gained_focus() {
+        ui.ctx().request_repaint();
+    }
+    if resp.has_focus() {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                resp.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+    }
     if ui.is_rect_visible(rect) {
         if resp.hovered() && !active {
             ui.painter()
@@ -359,6 +403,9 @@ pub fn nav_tab(ui: &mut egui::Ui, tab: MainTab, active: bool, width: f32, p: &Pa
             );
             ui.painter().rect_filled(line, 1.0_f32, p.accent_border);
         }
+        if resp.has_focus() {
+            draw_focus_ring(ui, rect.shrink2(egui::vec2(3.0, 3.0)), 4.0, p);
+        }
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -373,7 +420,7 @@ pub fn mode_row(
     p: &Palette,
 ) -> egui::Response {
     let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
 
     if ui.is_rect_visible(rect) {
         let fill = if active {
@@ -420,24 +467,24 @@ pub fn mode_row(
         };
 
         painter.text(
-            egui::pos2(rect.left() + 38.0, rect.top() + 14.0),
+            egui::pos2(rect.left() + 38.0, rect.top() + 13.0),
             egui::Align2::LEFT_CENTER,
             title,
             egui::FontId::proportional(12.8),
             title_col,
         );
         painter.text(
-            egui::pos2(rect.left() + 38.0, rect.top() + 29.0),
+            egui::pos2(rect.left() + 38.0, rect.top() + 27.5),
             egui::Align2::LEFT_CENTER,
             subtitle,
             egui::FontId::proportional(10.6),
             p.text_muted,
         );
 
-        if resp.hovered() || active {
+        if resp.hovered() || resp.has_focus() || active {
             let cx = rect.right() - 13.0;
             let cy = rect.center().y;
-            let col = if active { p.accent } else { p.text_faint };
+            let col = if active || resp.has_focus() { p.accent } else { p.text_faint };
             painter.line_segment(
                 [egui::pos2(cx - 2.5, cy - 3.5), egui::pos2(cx + 1.5, cy)],
                 egui::Stroke::new(1.3_f32, col),
@@ -446,6 +493,9 @@ pub fn mode_row(
                 [egui::pos2(cx + 1.5, cy), egui::pos2(cx - 2.5, cy + 3.5)],
                 egui::Stroke::new(1.3_f32, col),
             );
+        }
+        if resp.has_focus() {
+            draw_focus_ring(ui, rect, 4.0, p);
         }
     }
 
@@ -492,10 +542,14 @@ pub fn flat_button_icon(
             if selected { p.accent } else { fg },
         );
         painter.galley(egui::pos2(sx + icon_s + 6.0, rect.center().y - g.size().y * 0.5), g, fg);
+        if resp.has_focus() {
+            draw_focus_ring(ui, rect, 4.0, p);
+        }
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+#[allow(dead_code)]
 pub fn dot_pill_button(
     ui: &mut egui::Ui,
     dot: egui::Color32,
@@ -520,6 +574,9 @@ pub fn dot_pill_button(
         let sx = rect.center().x - tw * 0.5;
         painter.circle_filled(egui::pos2(sx + 3.0, rect.center().y), 2.8, dot);
         painter.galley(egui::pos2(sx + 12.0, rect.center().y - g.size().y * 0.5), g, p.text);
+        if resp.has_focus() {
+            draw_focus_ring(ui, rect, 4.0, p);
+        }
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -533,10 +590,30 @@ pub fn flat_button_sized(
     danger: bool,
     p: &Palette,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    flat_button_sized_enabled(ui, label, width, height, selected, danger, true, p)
+}
+
+pub fn flat_button_sized_enabled(
+    ui: &mut egui::Ui,
+    label: &str,
+    width: f32,
+    height: f32,
+    selected: bool,
+    danger: bool,
+    enabled: bool,
+    p: &Palette,
+) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), sense);
     if ui.is_rect_visible(rect) {
-        let fill = if danger {
-            if resp.hovered() { p.danger_bg } else { p.control_bg }
+        let fill = if !enabled {
+            egui::Color32::TRANSPARENT
+        } else if danger {
+            if resp.hovered() || resp.has_focus() { p.danger_bg } else { p.control_bg }
         } else if selected {
             p.row_active
         } else if resp.hovered() {
@@ -544,14 +621,18 @@ pub fn flat_button_sized(
         } else {
             p.control_bg
         };
-        let border = if danger && resp.hovered() {
+        let border = if !enabled {
+            p.hairline
+        } else if danger && (resp.hovered() || resp.has_focus()) {
             p.danger
         } else if selected {
             p.accent_border
         } else {
             p.hairline
         };
-        let fg = if danger && resp.hovered() {
+        let fg = if !enabled {
+            p.text_faint
+        } else if danger && (resp.hovered() || resp.has_focus()) {
             p.danger
         } else if selected {
             p.text
@@ -572,8 +653,15 @@ pub fn flat_button_sized(
             egui::FontId::proportional(11.1),
             fg,
         );
+        if enabled && resp.has_focus() {
+            draw_focus_ring(ui, rect, 4.0, p);
+        }
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 pub fn tiny_title_btn(
@@ -585,7 +673,7 @@ pub fn tiny_title_btn(
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, 24.0), egui::Sense::click());
     if ui.is_rect_visible(rect) {
-        let fill = if resp.hovered() {
+        let fill = if resp.hovered() || resp.has_focus() {
             if is_close {
                 egui::Color32::from_rgba_unmultiplied(196, 60, 68, 210)
             } else {
@@ -594,9 +682,9 @@ pub fn tiny_title_btn(
         } else {
             egui::Color32::TRANSPARENT
         };
-        let fg = if resp.hovered() && is_close {
+        let fg = if (resp.hovered() || resp.has_focus()) && is_close {
             egui::Color32::WHITE
-        } else if resp.hovered() {
+        } else if resp.hovered() || resp.has_focus() {
             p.text
         } else {
             p.text_muted
@@ -609,6 +697,9 @@ pub fn tiny_title_btn(
             egui::FontId::proportional(12.0),
             fg,
         );
+        if resp.has_focus() {
+            draw_focus_ring(ui, rect, 4.0, p);
+        }
     }
     resp.on_hover_text(tooltip)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -616,7 +707,7 @@ pub fn tiny_title_btn(
 
 pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, p: &Palette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(36.0, 18.0), egui::Sense::click());
-    if resp.clicked() {
+    if keyboard_activated(ui, &resp) {
         *on = !*on;
     }
     if ui.is_rect_visible(rect) {
@@ -632,28 +723,83 @@ pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, p: &Palette) -> egui::Res
         let cx = if *on { rect.right() - 9.0 } else { rect.left() + 9.0 };
         let knob = if *on { egui::Color32::WHITE } else { p.text_muted };
         ui.painter().circle_filled(egui::pos2(cx, rect.center().y), 6.0, knob);
+        if resp.has_focus() {
+            draw_focus_ring(ui, rect, 9.0, p);
+        }
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Stitch-inspired ringed-thumb continuous slider.
+/// Stitch-inspired ringed-thumb slider with full keyboard arrow snapping to `step`.
+/// Returns `(response, changed_by_key)`.
 pub fn slim_slider(
     ui: &mut egui::Ui,
     value: &mut f32,
     min: f32,
     max: f32,
+    step: f32,
     muted: bool,
     p: &Palette,
-) -> egui::Response {
+) -> (egui::Response, bool) {
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click_and_drag());
     let span = (max - min).max(1.0);
-    if (resp.dragged() || resp.clicked())
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        let t = ((pos.x - (rect.left() + 7.0)) / (rect.width() - 14.0).max(1.0)).clamp(0.0, 1.0);
-        *value = (min + t * span).round();
+    let snap = step.max(1.0);
+    let mut key_changed = false;
+
+    if resp.clicked() || resp.dragged() {
+        resp.request_focus();
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let t = ((pos.x - (rect.left() + 7.0)) / (rect.width() - 14.0).max(1.0)).clamp(0.0, 1.0);
+            let raw = min + t * span;
+            *value = ((raw / snap).round() * snap).clamp(min, max);
+        }
     }
+
+    if resp.gained_focus() {
+        ui.ctx().request_repaint();
+    }
+    if resp.has_focus() {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                resp.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+        let prev = *value;
+        ui.input_mut(|i| {
+            let big = snap * 5.0; // Shift+Arrow jumps 5 steps (e.g. ±10% on volume)
+            if i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight)
+                || i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowUp)
+            {
+                *value = (((*value / snap).floor() * snap) + big).clamp(min, max);
+            } else if i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft)
+                || i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowDown)
+            {
+                *value = (((*value / snap).ceil() * snap) - big).clamp(min, max);
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+            {
+                *value = (((*value / snap).floor() + 1.0) * snap).clamp(min, max);
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+            {
+                *value = (((*value / snap).ceil() - 1.0) * snap).clamp(min, max);
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+                *value = min;
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+                *value = max;
+            }
+        });
+        if (*value - prev).abs() > f32::EPSILON {
+            key_changed = true;
+        }
+    }
+
     if ui.is_rect_visible(rect) {
         let left = rect.left() + 7.0;
         let right = rect.right() - 7.0;
@@ -673,15 +819,24 @@ pub fn slim_slider(
             1.5_f32,
             col,
         );
-        let r = if resp.hovered() || resp.dragged() { 6.2 } else { 5.4 };
+        let r = if resp.dragged() {
+            4.2
+        } else if resp.hovered() || resp.has_focus() {
+            6.2
+        } else {
+            5.4
+        };
         painter.circle_filled(egui::pos2(tx, cy), r, p.thumb_ring);
         painter.circle_stroke(
             egui::pos2(tx, cy),
             r,
             egui::Stroke::new(2.0_f32, if muted { p.dot_idle } else { p.accent }),
         );
+        if resp.has_focus() {
+            draw_focus_ring(ui, rect, 4.0, p);
+        }
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    (resp.on_hover_cursor(egui::CursorIcon::PointingHand), key_changed)
 }
 
 pub fn settings_list_row(
@@ -723,24 +878,356 @@ pub fn compact_input(
     password: bool,
     p: &Palette,
 ) -> egui::Response {
-    let frame = egui::Frame::new()
+    let mut prepared = egui::Frame::new()
         .fill(p.input_bg)
         .stroke(egui::Stroke::new(1.0_f32, p.hairline))
         .corner_radius(4.0_f32)
-        .inner_margin(egui::Margin::symmetric(7, 4));
-    frame
-        .show(ui, |ui| {
-            ui.add_sized(
-                egui::vec2((width - 14.0).max(36.0), 15.0),
-                egui::TextEdit::singleline(text)
-                    .frame(false)
-                    .password(password)
-                    .hint_text(egui::RichText::new(hint).size(10.3).color(p.text_faint))
-                    .font(egui::FontId::proportional(11.0))
-                    .text_color(p.text),
+        .inner_margin(egui::Margin::symmetric(7, 4))
+        .begin(ui);
+    let inner = prepared.content_ui.add_sized(
+        egui::vec2((width - 14.0).max(36.0), 15.0),
+        egui::TextEdit::singleline(text)
+            .frame(false)
+            .password(password)
+            .hint_text(egui::RichText::new(hint).size(10.3).color(p.text_faint))
+            .font(egui::FontId::proportional(11.0))
+            .text_color(p.text),
+    );
+    let focused = inner.has_focus() || inner.gained_focus();
+    if focused {
+        prepared.frame.stroke = egui::Stroke::new(1.0_f32, egui::Color32::TRANSPARENT);
+    }
+    let outer = prepared.end(ui);
+    if focused {
+        ui.painter().rect_stroke(
+            outer.rect,
+            4.0_f32,
+            egui::Stroke::new(1.5_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    inner
+}
+
+/// Interactive expand/collapse disclosure chevron for hierarchical process rows.
+/// Supports mouse click, `Enter`/`Space` toggle, `ArrowRight` expand, and `ArrowLeft` collapse.
+pub fn tree_disclosure_btn(
+    ui: &mut egui::Ui,
+    expanded: bool,
+    p: &Palette,
+) -> (egui::Response, TreeAction) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(16.0, 20.0), egui::Sense::click());
+    if resp.gained_focus() {
+        ui.ctx().request_repaint();
+    }
+    if resp.has_focus() {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                resp.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+    }
+    let mut action = TreeAction::None;
+    if resp.clicked() {
+        action = TreeAction::Toggle;
+    } else if resp.has_focus() {
+        ui.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+            {
+                action = TreeAction::Toggle;
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+                action = TreeAction::Expand;
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+                action = TreeAction::Collapse;
+            }
+        });
+    }
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() || resp.has_focus() {
+            ui.painter().rect_filled(rect, 3.0_f32, p.control_hover);
+        }
+        let col = if resp.hovered() || resp.has_focus() || expanded {
+            p.accent
+        } else {
+            p.text_muted
+        };
+        let c = rect.center();
+        let st = egui::Stroke::new(1.3_f32, col);
+        if expanded {
+            // Down chevron ▾
+            ui.painter().line_segment([egui::pos2(c.x - 3.2, c.y - 1.5), egui::pos2(c.x, c.y + 1.8)], st);
+            ui.painter().line_segment([egui::pos2(c.x, c.y + 1.8), egui::pos2(c.x + 3.2, c.y - 1.5)], st);
+        } else {
+            // Right chevron ▸
+            ui.painter().line_segment([egui::pos2(c.x - 1.5, c.y - 3.2), egui::pos2(c.x + 1.8, c.y)], st);
+            ui.painter().line_segment([egui::pos2(c.x + 1.8, c.y), egui::pos2(c.x - 1.5, c.y + 3.2)], st);
+        }
+        if resp.has_focus() {
+            draw_focus_ring(ui, rect, 3.0, p);
+        }
+    }
+    (resp.on_hover_cursor(egui::CursorIcon::PointingHand), action)
+}
+
+fn draw_metric_chart(
+    painter: &egui::Painter,
+    outer: egui::Rect,
+    label: &str,
+    latest_text: &str,
+    line_col: egui::Color32,
+    pts: &[(f32, f32)],
+    empty_hint: &str,
+    p: &Palette,
+) {
+    painter.rect(
+        outer,
+        4.0_f32,
+        p.input_bg,
+        egui::Stroke::new(1.0_f32, p.hairline),
+        egui::StrokeKind::Inside,
+    );
+
+    let header_h = 17.0;
+    let hy = outer.top() + header_h * 0.5 + 1.0;
+
+    // Header: colored dot + metric name on left, live value on right
+    painter.circle_filled(egui::pos2(outer.left() + 9.0, hy), 2.5, line_col);
+    painter.text(
+        egui::pos2(outer.left() + 15.0, hy),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(9.4),
+        p.text_faint,
+    );
+    painter.text(
+        egui::pos2(outer.right() - 7.0, hy),
+        egui::Align2::RIGHT_CENTER,
+        latest_text,
+        egui::FontId::proportional(9.8),
+        p.text,
+    );
+
+    // Y-axis gutter on the left for 100% / 50% / 0% parameters
+    let y_axis_w = 27.0;
+    let plot = egui::Rect::from_min_max(
+        egui::pos2(outer.left() + 5.0 + y_axis_w, outer.top() + header_h + 3.0),
+        egui::pos2(outer.right() - 7.0, outer.bottom() - 13.0),
+    );
+    if plot.width() < 20.0 || plot.height() < 16.0 {
+        return;
+    }
+
+    let grid_col = egui::Color32::from_rgba_unmultiplied(
+        p.hairline.r(),
+        p.hairline.g(),
+        p.hairline.b(),
+        p.hairline.a().min(120),
+    );
+    let y_font = egui::FontId::proportional(8.0);
+    for (frac, lbl) in [(1.0_f32, "100%"), (0.5, "50%"), (0.0, "0%")] {
+        let y = plot.bottom() - frac * plot.height();
+        painter.line_segment(
+            [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+            egui::Stroke::new(1.0_f32, grid_col),
+        );
+        painter.text(
+            egui::pos2(plot.left() - 3.0, y),
+            egui::Align2::RIGHT_CENTER,
+            lbl,
+            y_font.clone(),
+            p.text_faint,
+        );
+    }
+
+    // Subtle vertical mid-window guide (-30s)
+    let mid_x = plot.center().x;
+    painter.line_segment(
+        [egui::pos2(mid_x, plot.top()), egui::pos2(mid_x, plot.bottom())],
+        egui::Stroke::new(1.0_f32, grid_col),
+    );
+
+    // X-axis labels
+    let by = outer.bottom() - 6.0;
+    let x_font = egui::FontId::proportional(8.2);
+    painter.text(egui::pos2(plot.left(), by), egui::Align2::LEFT_CENTER, "-60s", x_font.clone(), p.text_faint);
+    if plot.width() >= 180.0 {
+        painter.text(egui::pos2(mid_x, by), egui::Align2::CENTER_CENTER, "-30s", x_font.clone(), p.text_faint);
+    }
+    painter.text(egui::pos2(plot.right(), by), egui::Align2::RIGHT_CENTER, "now", x_font, p.text_faint);
+
+    if pts.is_empty() {
+        painter.text(
+            plot.center(),
+            egui::Align2::CENTER_CENTER,
+            empty_hint,
+            egui::FontId::proportional(9.0),
+            p.text_faint,
+        );
+        return;
+    }
+
+    let mapped: Vec<egui::Pos2> = pts
+        .iter()
+        .map(|&(x_norm, pct)| {
+            egui::pos2(
+                plot.left() + x_norm * plot.width(),
+                plot.bottom() - (pct.clamp(0.0, 100.0) / 100.0) * plot.height(),
             )
         })
-        .inner
+        .collect();
+
+    if mapped.len() >= 2 {
+        let fill = egui::Color32::from_rgba_unmultiplied(line_col.r(), line_col.g(), line_col.b(), 34);
+        let mut mesh = egui::Mesh::default();
+        for w in mapped.windows(2) {
+            let p0 = w[0];
+            let p1 = w[1];
+            let b0 = egui::pos2(p0.x, plot.bottom());
+            let b1 = egui::pos2(p1.x, plot.bottom());
+            let base = mesh.vertices.len() as u32;
+            mesh.colored_vertex(p0, fill);
+            mesh.colored_vertex(p1, fill);
+            mesh.colored_vertex(b1, egui::Color32::TRANSPARENT);
+            mesh.colored_vertex(b0, egui::Color32::TRANSPARENT);
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base, base + 2, base + 3);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+        painter.add(egui::Shape::line(mapped.clone(), egui::Stroke::new(1.4_f32, line_col)));
+    }
+
+    if let Some(&lp) = mapped.last() {
+        painter.circle_filled(lp, 2.4, line_col);
+    }
+}
+
+/// Side-by-side 60-second CPU and RAM charts with explicit Y-axis percentage labels.
+pub fn usage_graph(
+    ui: &mut egui::Ui,
+    history: &UsageHistory,
+    now_secs: f64,
+    height: f32,
+    p: &Palette,
+) -> egui::Response {
+    let (outer, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
+    if !ui.is_rect_visible(outer) {
+        return resp;
+    }
+
+    let gap = 6.0;
+    let half_w = ((outer.width() - gap) * 0.5).max(80.0);
+    let cpu_rect = egui::Rect::from_min_size(outer.min, egui::vec2(half_w, outer.height()));
+    let ram_rect = egui::Rect::from_min_size(
+        egui::pos2(cpu_rect.right() + gap, outer.top()),
+        egui::vec2((outer.right() - (cpu_rect.right() + gap)).max(80.0), outer.height()),
+    );
+
+    let cpu_latest = history
+        .latest()
+        .map(|s| format!("{:.1}%", s.cpu_pct))
+        .unwrap_or_else(|| "—".to_string());
+    let ram_latest = history
+        .latest()
+        .map(|s| format!("{:.1}%", s.ram_pct))
+        .unwrap_or_else(|| "—".to_string());
+
+    let raw_pts = history.normalized_points(now_secs);
+    let cpu_pts: Vec<(f32, f32)> = raw_pts.iter().map(|&(x, c, _)| (x, c)).collect();
+    let ram_pts: Vec<(f32, f32)> = raw_pts.iter().map(|&(x, _, r)| (x, r)).collect();
+
+    let painter = ui.painter();
+    draw_metric_chart(
+        painter,
+        cpu_rect,
+        "CPU",
+        &cpu_latest,
+        p.accent,
+        &cpu_pts,
+        "Sampling…",
+        p,
+    );
+    draw_metric_chart(
+        painter,
+        ram_rect,
+        "RAM",
+        &ram_latest,
+        p.dot_ok,
+        &ram_pts,
+        "Sampling…",
+        p,
+    );
+    resp
+}
+
+pub struct TaskColumns {
+    pub x_pid: f32,
+    pub x_cpu: f32,
+    pub x_ram: f32,
+    pub x_rampct: Option<f32>,
+    pub name_chars: usize,
+}
+
+/// Configures a sleek, floating overlay scrollbar matching the flat DeskKeep palette.
+pub fn apply_slim_scroll_style(ui: &mut egui::Ui, p: &Palette) {
+    let scroll = &mut ui.style_mut().spacing.scroll;
+    scroll.floating = true;
+    scroll.bar_width = 5.0;
+    scroll.floating_width = 5.0;
+    scroll.floating_allocated_width = 0.0;
+    scroll.handle_min_length = 28.0;
+    scroll.bar_inner_margin = 2.0;
+    scroll.bar_outer_margin = 1.0;
+    scroll.foreground_color = false;
+    scroll.dormant_background_opacity = 0.0;
+    scroll.active_background_opacity = 0.14;
+    scroll.interact_background_opacity = 0.22;
+    scroll.dormant_handle_opacity = 0.35;
+    scroll.active_handle_opacity = 0.65;
+    scroll.interact_handle_opacity = 0.90;
+
+    let v = &mut ui.style_mut().visuals;
+    v.widgets.inactive.bg_fill = p.text_faint;
+    v.widgets.hovered.bg_fill = p.text_muted;
+    v.widgets.active.bg_fill = p.accent;
+}
+
+/// Right-anchors numeric columns so resizing wider expands the `PROCESS` name column.
+pub fn task_columns(width: f32, show_ram_pct: bool) -> TaskColumns {
+    let w = width.max(416.0);
+    let act_reserve = 106.0; // Leaves comfortable spacing between Kill button and floating scrollbar
+    let right_edge = w - act_reserve;
+    if show_ram_pct {
+        let x_rampct = right_edge - 30.0;
+        let x_ram = x_rampct - 44.0;
+        let x_cpu = x_ram - 42.0;
+        let x_pid = x_cpu - 44.0;
+        let name_chars = (((x_pid - 26.0) / 6.2).floor() as usize).max(14);
+        TaskColumns {
+            x_pid,
+            x_cpu,
+            x_ram,
+            x_rampct: Some(x_rampct),
+            name_chars,
+        }
+    } else {
+        let x_ram = right_edge - 36.0;
+        let x_cpu = x_ram - 50.0;
+        let x_pid = x_cpu - 48.0;
+        let name_chars = (((x_pid - 26.0) / 6.2).floor() as usize).max(18);
+        TaskColumns {
+            x_pid,
+            x_cpu,
+            x_ram,
+            x_rampct: None,
+            name_chars,
+        }
+    }
 }
 
 pub fn truncate_chars(s: &str, max_chars: usize) -> String {

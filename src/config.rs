@@ -1,3 +1,4 @@
+use crate::panel::PanelMode;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
@@ -183,8 +184,8 @@ impl Default for PathsConfig {
             remote_set_dpi_script: "/usr/local/bin/set-dpi.sh".to_string(),
             hdmi_output: "HDMI-1".to_string(),
             internal_output: "eDP-1".to_string(),
-            native_mode: "1366x768".to_string(),
-            native_label: "Native (768p)".to_string(),
+            native_mode: String::new(), // Empty (or "auto") => detect dynamically from xrandr preferred (+) mode
+            native_label: String::new(),
             alt_mode: "1920x1080".to_string(),
             alt_label: "1080p".to_string(),
         }
@@ -235,8 +236,12 @@ pub struct AppConfig {
     pub tint_opacity: u8,
     pub always_on_top: bool,
     pub poll_interval_secs: u64,
+    /// Polling cadence in milliseconds (`100` = Realtime 0.1s, or `1000`/`2000`/`3000`/`5000`/`10000`).
+    /// When `0` (legacy config), derived automatically from `poll_interval_secs * 1000`.
+    pub poll_interval_ms: u64,
     pub lan_audio_enabled: bool,
     pub kvm_edge: KvmEdge,
+    pub panel_mode: PanelMode,
     pub connection: ConnectionConfig,
     pub paths: PathsConfig,
     pub modes: ModesConfig,
@@ -246,15 +251,17 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            app_title: "DeskLink".to_string(),
+            app_title: "DeskKeep".to_string(),
             theme_dark: true,
             backdrop: BackdropKind::Mica,
             acrylic_blur: BlurLevel::Light,
             tint_opacity: 44,
             always_on_top: false,
             poll_interval_secs: 3,
+            poll_interval_ms: 3000,
             lan_audio_enabled: true,
             kvm_edge: KvmEdge::Right,
+            panel_mode: PanelMode::Auto,
             connection: ConnectionConfig::default(),
             paths: PathsConfig::default(),
             modes: ModesConfig::default(),
@@ -275,11 +282,18 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn sanitize(&mut self) {
         self.tint_opacity = self.tint_opacity.clamp(20, 95);
-        if ![2, 3, 5, 10].contains(&self.poll_interval_secs) {
+        if ![1, 3, 5, 10, 30, 60].contains(&self.poll_interval_secs) {
             self.poll_interval_secs = 3;
         }
+        if self.poll_interval_ms == 0 {
+            self.poll_interval_ms = self.poll_interval_secs * 1000;
+        }
+        if ![100, 1000, 3000, 5000, 10_000, 30_000, 60_000].contains(&self.poll_interval_ms) {
+            self.poll_interval_ms = 3000;
+        }
+        self.poll_interval_secs = (self.poll_interval_ms / 1000).max(1);
         if self.app_title.trim().is_empty() {
-            self.app_title = "DeskLink".to_string();
+            self.app_title = "DeskKeep".to_string();
         }
         if self.connection.audio_port == 0 {
             self.connection.audio_port = 24801;
@@ -342,11 +356,11 @@ pub fn detect_user_home() -> PathBuf {
 
 pub fn default_config_path() -> PathBuf {
     if let Ok(appdata) = env::var("APPDATA") {
-        return PathBuf::from(appdata).join("desklink").join("config.json");
+        return PathBuf::from(appdata).join("deskkeep").join("config.json");
     }
     detect_user_home()
         .join(".config")
-        .join("desklink")
+        .join("deskkeep")
         .join("config.json")
 }
 
@@ -386,4 +400,24 @@ pub fn shell_quote(s: &str) -> String {
         let escaped = s.replace('\'', "'\"'\"'");
         format!("'{escaped}'")
     }
+}
+
+/// Format a human-friendly button label from a dynamic mode like `"1366x768"` -> `"Native (768p)"`.
+pub fn format_native_label(mode: &str) -> String {
+    let trimmed = mode.trim();
+    if let Some((_, h_str)) = trimmed.split_once('x')
+        && let Ok(h) = h_str.parse::<u32>()
+    {
+        return match h {
+            2160 => "Native (4K)".to_string(),
+            4320 => "Native (8K)".to_string(),
+            _ => format!("Native ({h}p)"),
+        };
+    }
+    "Native".to_string()
+}
+
+pub fn is_auto_setting(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("auto")
 }

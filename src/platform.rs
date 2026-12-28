@@ -1,4 +1,5 @@
 use crate::config::{AppConfig, BackdropKind, BlurLevel, ConnectionConfig, KvmEdge};
+use crate::panel::build_panel_apply_cmd;
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ffi::c_void;
@@ -20,23 +21,26 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress
 use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetClientRect, GetWindowLongPtrW, HTCAPTION, HTCLIENT, HWND_NOTOPMOST,
-    HWND_TOPMOST, MINMAXINFO, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO, WM_NCACTIVATE,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCPAINT, WM_STYLECHANGING, WS_CAPTION,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    GWL_STYLE, GetClientRect, GetWindowLongPtrW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+    HTCLIENT, HTLEFT, HWND_NOTOPMOST, HWND_TOPMOST, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    MINMAXINFO, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_NCPAINT, WM_STYLECHANGING, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 
-pub const STATIC_WINDOW_W: f32 = 448.0;
-pub const STATIC_WINDOW_H: f32 = 626.0;
+pub const MIN_WINDOW_W: f32 = 568.0;
+pub const MIN_WINDOW_H: f32 = 626.0;
+pub const STATIC_WINDOW_W: f32 = MIN_WINDOW_W;
+pub const STATIC_WINDOW_H: f32 = MIN_WINDOW_H;
 pub const TITLEBAR_LOGICAL_H: f32 = 38.0;
 const TITLEBAR_BUTTONS_LOGICAL_W: f32 = 76.0; // Minimize + Close only
+const RESIZE_BORDER_LOGICAL: f32 = 6.0;
 
 const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
 const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
-// Strip caption, sysmenu, min/max, and thickframe so window is truly borderless & static
-const BORDERLESS_STATIC_STRIP: u32 =
-    WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME;
+// Strip caption/sysmenu/min/max so no default Windows icons ever appear; keep WS_THICKFRAME for native borderless resize
+const BORDERLESS_STRIP: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
 
 const DWMSBT_NONE: i32 = 1;
 const DWMSBT_MAINWINDOW: i32 = 2; // Mica
@@ -68,6 +72,48 @@ struct WindowCompositionAttribData {
 type SetWindowCompositionAttributeFn =
     unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
 
+/// Computes Win32 `WM_NCHITTEST` zone for a resizable borderless window.
+pub fn borderless_hit_test(x: i32, y: i32, width: i32, height: i32, scale: f32) -> i32 {
+    let s = scale.max(1.0);
+    let b = (RESIZE_BORDER_LOGICAL * s).round() as i32;
+    let tb_h = (TITLEBAR_LOGICAL_H * s).round() as i32;
+    let btn_w = (TITLEBAR_BUTTONS_LOGICAL_W * s).round() as i32;
+
+    let on_left = x < b;
+    let on_right = x >= width - b;
+    let on_top = y < b;
+    let on_bottom = y >= height - b;
+
+    if on_top && on_left {
+        return HTTOPLEFT as i32;
+    }
+    if on_top && on_right {
+        return HTTOPRIGHT as i32;
+    }
+    if on_bottom && on_left {
+        return HTBOTTOMLEFT as i32;
+    }
+    if on_bottom && on_right {
+        return HTBOTTOMRIGHT as i32;
+    }
+    if on_left {
+        return HTLEFT as i32;
+    }
+    if on_right {
+        return HTRIGHT as i32;
+    }
+    if on_top {
+        return HTTOP as i32;
+    }
+    if on_bottom {
+        return HTBOTTOM as i32;
+    }
+    if y >= 0 && y < tb_h && x < width - btn_w {
+        return HTCAPTION as i32;
+    }
+    HTCLIENT as i32
+}
+
 unsafe extern "system" fn borderless_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -80,18 +126,16 @@ unsafe extern "system" fn borderless_subclass_proc(
         match msg {
             WM_STYLECHANGING if wparam as i32 == GWL_STYLE => {
                 let ss = &mut *(lparam as *mut STYLESTRUCT);
-                ss.styleNew &= !BORDERLESS_STATIC_STRIP;
+                ss.styleNew = (ss.styleNew & !BORDERLESS_STRIP) | WS_THICKFRAME;
             }
             WM_NCCALCSIZE if wparam != 0 => return 0,
             WM_GETMINMAXINFO => {
                 let scale = f32::from_bits(UI_SCALE_BITS.load(Ordering::Relaxed)).max(1.0);
-                let w = (STATIC_WINDOW_W * scale).round() as i32;
-                let h = (STATIC_WINDOW_H * scale).round() as i32;
+                let min_w = (MIN_WINDOW_W * scale).round() as i32;
+                let min_h = (MIN_WINDOW_H * scale).round() as i32;
                 let mmi = &mut *(lparam as *mut MINMAXINFO);
-                mmi.ptMinTrackSize.x = w;
-                mmi.ptMinTrackSize.y = h;
-                mmi.ptMaxTrackSize.x = w;
-                mmi.ptMaxTrackSize.y = h;
+                mmi.ptMinTrackSize.x = min_w;
+                mmi.ptMinTrackSize.y = min_h;
                 return 0;
             }
             WM_NCACTIVATE => {
@@ -101,7 +145,7 @@ unsafe extern "system" fn borderless_subclass_proc(
             WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME | WM_NCLBUTTONDBLCLK => {
                 return 0;
             }
-            // Static borderless window: drag anywhere on left titlebar, clicks pass through on min/close
+            // Resizable borderless window: outer edges resize, left titlebar drags, min/close stay clickable
             WM_NCHITTEST => {
                 let scale = f32::from_bits(UI_SCALE_BITS.load(Ordering::Relaxed)).max(1.0);
                 let mut pt = POINT {
@@ -116,15 +160,8 @@ unsafe extern "system" fn borderless_subclass_proc(
                         bottom: 0,
                     };
                     if GetClientRect(hwnd, &mut cr) != 0 {
-                        let tb_h = (TITLEBAR_LOGICAL_H * scale).round() as i32;
-                        let btn_w = (TITLEBAR_BUTTONS_LOGICAL_W * scale).round() as i32;
-                        if pt.y >= 0 && pt.y < tb_h {
-                            if pt.x < cr.right - btn_w {
-                                return HTCAPTION as LRESULT;
-                            }
-                            return HTCLIENT as LRESULT;
-                        }
-                        return HTCLIENT as LRESULT;
+                        return borderless_hit_test(pt.x, pt.y, cr.right, cr.bottom, scale)
+                            as LRESULT;
                     }
                 }
             }
@@ -192,7 +229,7 @@ pub fn apply_window_style(
                 let _ = SetWindowSubclass(hwnd, Some(borderless_subclass_proc), 1, 0);
             }
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            let clean_style = style & !(BORDERLESS_STATIC_STRIP as isize);
+            let clean_style = (style & !(BORDERLESS_STRIP as isize)) | (WS_THICKFRAME as isize);
             if clean_style != style {
                 SetWindowLongPtrW(hwnd, GWL_STYLE, clean_style);
             }
@@ -316,14 +353,48 @@ pub fn run_ssh(conn: &ConnectionConfig, remote_cmd: &str) -> Result<String, Stri
 }
 
 pub fn is_win_proc_running(image_name: &str) -> bool {
-    if let Ok(out) = hidden_cmd("tasklist")
-        .args(["/FI", &format!("IMAGENAME eq {image_name}"), "/NH"])
-        .output()
-    {
-        let s = String::from_utf8_lossy(&out.stdout);
-        return s.to_lowercase().contains(&image_name.to_lowercase());
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let target = image_name.to_ascii_lowercase();
+    let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if handle == INVALID_HANDLE_VALUE {
+        return false;
     }
-    false
+
+    let mut pe = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        cntUsage: 0,
+        th32ProcessID: 0,
+        th32DefaultHeapID: 0,
+        th32ModuleID: 0,
+        cntThreads: 0,
+        th32ParentProcessID: 0,
+        pcPriClassBase: 0,
+        dwFlags: 0,
+        szExeFile: [0; 260],
+    };
+
+    let mut found = false;
+    let mut ok = unsafe { Process32FirstW(handle, &mut pe) };
+    while ok != 0 {
+        let len = pe
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(pe.szExeFile.len());
+        let name = String::from_utf16_lossy(&pe.szExeFile[..len]);
+        if name.eq_ignore_ascii_case(&target) {
+            found = true;
+            break;
+        }
+        ok = unsafe { Process32NextW(handle, &mut pe) };
+    }
+    unsafe { CloseHandle(handle) };
+    found
 }
 
 pub fn open_folder(path: &Path) {
@@ -407,10 +478,15 @@ pub fn stop_video_stream(cfg: &AppConfig) -> String {
         String::new()
     };
     let stop_script = cfg.paths.remote_stop_script.trim();
+    let env = cfg.connection.remote_env_prefix();
+    let panel_apply = build_panel_apply_cmd(cfg, cfg.panel_mode);
+    let wake_cmd = format!(
+        "\n{panel_apply}\n{env}; export DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/$(id -u)/bus\"\nxfce4-screensaver-command -d 2>/dev/null || true\nxset s reset 2>/dev/null || true\nxset dpms force on 2>/dev/null || true"
+    );
     let remote = if stop_script.is_empty() {
-        close_cmd
+        format!("{close_cmd}{wake_cmd}")
     } else {
-        format!("{close_cmd}{stop_script}")
+        format!("{close_cmd}{stop_script}{wake_cmd}")
     };
     if remote.trim().is_empty() {
         return "Moonlight stopped".to_string();
@@ -429,6 +505,9 @@ pub fn launch_moonlight_profile(cfg: &AppConfig, profile: &str) -> String {
     let _ = hidden_cmd("taskkill")
         .args(["/F", "/IM", "Moonlight.exe"])
         .output();
+    let sync_cmd = build_panel_apply_cmd(cfg, cfg.panel_mode);
+    // Persist panel-mode before Moonlight triggers Sunshine's prep-cmd
+    let _ = run_ssh(&cfg.connection, &sync_cmd);
     match hidden_cmd("powershell.exe")
         .args([
             "-NoProfile",
@@ -443,7 +522,8 @@ pub fn launch_moonlight_profile(cfg: &AppConfig, profile: &str) -> String {
         .spawn()
     {
         Ok(_) => {
-            thread::sleep(Duration::from_millis(900));
+            thread::sleep(Duration::from_millis(1200));
+            let _ = run_ssh(&cfg.connection, &sync_cmd);
             format!("Launched {profile}")
         }
         Err(e) => format!("Launch error: {e}"),

@@ -2,18 +2,112 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
 use std::io::Read;
 use std::net::{SocketAddr, TcpStream};
+use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioTarget {
     pub enabled: bool,
     pub addr: String,
 }
 
-/// Native Rust WASAPI LAN audio receiver with live-reconfigurable target & enable flag.
+/// Decodes interleaved little-endian S16LE stereo PCM bytes into normalized `(l, r)` floats,
+/// preserving any trailing partial frame bytes (`0..3`) in `rem` for the next TCP read.
+pub fn decode_pcm_s16le_stereo(
+    chunk: &[u8],
+    rem: &mut [u8; 4],
+    rem_len: &mut usize,
+    scratch: &mut Vec<u8>,
+    out_frames: &mut Vec<(f32, f32)>,
+) {
+    scratch.clear();
+    scratch.extend_from_slice(&rem[..*rem_len]);
+    scratch.extend_from_slice(chunk);
+
+    let full_bytes = (scratch.len() / 4) * 4;
+    out_frames.clear();
+    out_frames.reserve(full_bytes / 4);
+    for frame in scratch[..full_bytes].chunks_exact(4) {
+        let l = i16::from_le_bytes([frame[0], frame[1]]) as f32 / 32768.0;
+        let r = i16::from_le_bytes([frame[2], frame[3]]) as f32 / 32768.0;
+        out_frames.push((l, r));
+    }
+
+    *rem_len = scratch.len() - full_bytes;
+    if *rem_len > 0 {
+        rem[..*rem_len].copy_from_slice(&scratch[full_bytes..]);
+    }
+}
+
+/// Enables TCP keepalive (`SO_KEEPALIVE` + `SIO_KEEPALIVE_VALS`) on a persistent Windows `TcpStream`
+/// so a single open socket stays alive indefinitely during silence while still detecting dead peers.
+pub fn configure_persistent_audio_socket(
+    stream: &TcpStream,
+    idle_ms: u32,
+    interval_ms: u32,
+) -> Result<(), i32> {
+    use windows_sys::Win32::Networking::WinSock::{
+        SIO_KEEPALIVE_VALS, SO_KEEPALIVE, SOCKET, SOL_SOCKET, setsockopt, tcp_keepalive,
+    };
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAIoctl(
+            s: SOCKET,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *const std::ffi::c_void,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut std::ffi::c_void,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut std::ffi::c_void,
+            lp_completion_routine: *const std::ffi::c_void,
+        ) -> i32;
+    }
+    let sock = stream.as_raw_socket() as SOCKET;
+    let on: i32 = 1;
+    let rc_opt = unsafe {
+        setsockopt(
+            sock,
+            SOL_SOCKET,
+            SO_KEEPALIVE,
+            &on as *const i32 as *const u8,
+            std::mem::size_of::<i32>() as i32,
+        )
+    };
+    if rc_opt != 0 {
+        return Err(rc_opt);
+    }
+
+    let mut ka = tcp_keepalive {
+        onoff: 1,
+        keepalivetime: idle_ms.max(1000),
+        keepaliveinterval: interval_ms.max(500),
+    };
+    let mut bytes_returned: u32 = 0;
+    let rc_ioctl = unsafe {
+        WSAIoctl(
+            sock,
+            SIO_KEEPALIVE_VALS,
+            &mut ka as *mut tcp_keepalive as *const std::ffi::c_void,
+            std::mem::size_of::<tcp_keepalive>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    if rc_ioctl != 0 {
+        return Err(rc_ioctl);
+    }
+    Ok(())
+}
+
+/// Native Rust WASAPI LAN audio receiver using a single **persistent** open TCP socket
+/// (kernel `SO_KEEPALIVE` detects dead peers; silence/read timeouts never tear down the socket).
 pub fn spawn_lan_audio_receiver(
     target: Arc<Mutex<AudioTarget>>,
     connected_flag: Arc<AtomicBool>,
@@ -23,6 +117,10 @@ pub fn spawn_lan_audio_receiver(
 
     thread::spawn(move || {
         let mut buf = [0u8; 3840];
+        let mut scratch = Vec::with_capacity(3848);
+        let mut frames = Vec::with_capacity(962);
+        let mut retry_ms: u64 = 400;
+
         loop {
             let cur = target
                 .lock()
@@ -36,6 +134,7 @@ pub fn spawn_lan_audio_receiver(
                 if let Ok(mut q) = ring_net.lock() {
                     q.clear();
                 }
+                retry_ms = 400;
                 thread::sleep(Duration::from_millis(500));
                 continue;
             }
@@ -47,13 +146,16 @@ pub fn spawn_lan_audio_receiver(
 
             match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
                 Ok(mut stream) => {
+                    retry_ms = 400;
                     let _ = stream.set_nodelay(true);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    // Short read timeout only lets the loop re-check target.enabled/addr changes;
+                    // timeouts NEVER close the persistent socket during silence!
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                    let _ = configure_persistent_audio_socket(&stream, 5_000, 2_000);
                     connected_flag.store(true, Ordering::Relaxed);
 
                     let mut rem = [0u8; 4];
                     let mut rem_len = 0usize;
-                    let mut consecutive_timeouts = 0u8;
 
                     loop {
                         let still_same = target
@@ -64,44 +166,31 @@ pub fn spawn_lan_audio_receiver(
                             break;
                         }
                         match stream.read(&mut buf) {
-                            Ok(0) => break,
+                            Ok(0) => break, // True peer EOF
                             Ok(n) => {
-                                consecutive_timeouts = 0;
-                                let total = rem_len + n;
-                                let mut frames = Vec::with_capacity(total / 4);
-                                let mut combined = Vec::with_capacity(total);
-                                combined.extend_from_slice(&rem[..rem_len]);
-                                combined.extend_from_slice(&buf[..n]);
-
-                                let full_bytes = (combined.len() / 4) * 4;
-                                for chunk in combined[..full_bytes].chunks_exact(4) {
-                                    let l =
-                                        i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0;
-                                    let r =
-                                        i16::from_le_bytes([chunk[2], chunk[3]]) as f32 / 32768.0;
-                                    frames.push((l, r));
-                                }
-                                rem_len = combined.len() - full_bytes;
-                                if rem_len > 0 {
-                                    rem[..rem_len].copy_from_slice(&combined[full_bytes..]);
-                                }
-
-                                if let Ok(mut q) = ring_net.lock() {
+                                decode_pcm_s16le_stereo(
+                                    &buf[..n],
+                                    &mut rem,
+                                    &mut rem_len,
+                                    &mut scratch,
+                                    &mut frames,
+                                );
+                                if !frames.is_empty()
+                                    && let Ok(mut q) = ring_net.lock()
+                                {
                                     if q.len() > 4080 {
                                         let drop_n = q.len() - 1920;
                                         q.drain(..drop_n);
                                     }
-                                    q.extend(frames);
+                                    q.extend(frames.iter().copied());
                                 }
                             }
                             Err(ref e)
                                 if e.kind() == std::io::ErrorKind::WouldBlock
                                     || e.kind() == std::io::ErrorKind::TimedOut =>
                             {
-                                consecutive_timeouts += 1;
-                                if consecutive_timeouts >= 4 {
-                                    break;
-                                }
+                                // Keep the exact persistent socket open across silent/idle periods
+                                continue;
                             }
                             Err(_) => break,
                         }
@@ -111,11 +200,12 @@ pub fn spawn_lan_audio_receiver(
                     if let Ok(mut q) = ring_net.lock() {
                         q.clear();
                     }
-                    thread::sleep(Duration::from_millis(400));
+                    thread::sleep(Duration::from_millis(300));
                 }
                 Err(_) => {
                     connected_flag.store(false, Ordering::Relaxed);
-                    thread::sleep(Duration::from_secs(2));
+                    thread::sleep(Duration::from_millis(retry_ms));
+                    retry_ms = (retry_ms * 2).min(2_000);
                 }
             }
         }
