@@ -1,0 +1,9 @@
+/target/
+config.json
+*.local.json
+*.log
+*.png
+*.webp
+*.jpg
+.DS_Store
+Thumbs.db

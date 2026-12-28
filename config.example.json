@@ -1,0 +1,52 @@
+{
+  "app_title": "DeskLink",
+  "theme_dark": true,
+  "backdrop": "Mica",
+  "acrylic_blur": "Light",
+  "tint_opacity": 44,
+  "always_on_top": false,
+  "poll_interval_secs": 3,
+  "lan_audio_enabled": true,
+  "kvm_edge": "Right",
+  "connection": {
+    "ssh_host": "user@192.168.1.100",
+    "ssh_key_path": "",
+    "display": ":0",
+    "xauthority": "",
+    "audio_port": 24801,
+    "sunshine_api_url": "https://localhost:47990",
+    "sunshine_user": "",
+    "sunshine_pass": ""
+  },
+  "paths": {
+    "deskflow_core_exe": "C:\\Program Files\\Deskflow\\deskflow-core.exe",
+    "deskflow_config_dir": "C:\\Users\\You\\.deskflow",
+    "deskflow_local_name": "Windows-PC",
+    "deskflow_remote_name": "linux-host",
+    "moonlight_launch_script": "C:\\Users\\You\\.moonlight\\Launch-Remote.ps1",
+    "remote_stop_script": "/usr/local/bin/sunshine-virt-stop.sh",
+    "remote_toggle_audio_script": "/usr/local/bin/toggle-audio-output.sh",
+    "remote_toggle_screen_cmd": "sudo /usr/local/bin/toggle-screen",
+    "remote_set_dpi_script": "/usr/local/bin/set-dpi.sh",
+    "hdmi_output": "HDMI-1",
+    "internal_output": "eDP-1",
+    "native_mode": "1366x768",
+    "native_label": "Native (768p)",
+    "alt_mode": "1920x1080",
+    "alt_label": "1080p"
+  },
+  "modes": {
+    "profile_hdmi_highres": "1. High-Res + HDMI On",
+    "profile_virtual_only": "2. High-Res Only (HDMI Off)"
+  },
+  "launchers": [
+    {
+      "name": "Terminal",
+      "command": "xfce4-terminal"
+    },
+    {
+      "name": "Browser",
+      "command": "google-chrome"
+    }
+  ]
+}
